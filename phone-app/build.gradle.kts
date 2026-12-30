@@ -4,12 +4,12 @@ plugins {
 }
 
 android {
-    namespace = "com.tv.remote"
+    namespace = "com.tvspam.phone"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
 
     defaultConfig {
-        applicationId = "com.tv.remote"
+        applicationId = "com.tvspam.phone"
         minSdk = 26
         targetSdk = 34
         versionCode = 1
@@ -37,4 +37,27 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     // Pure-JVM ADB client: lets the phone talk to the TV's adbd directly over Wi-Fi.
     implementation("dev.mobile:dadb:1.2.10")
+}
+
+// Ship the tv-agent helper inside the phone app: it is pushed to the TV on connect.
+abstract class BundleAgent : DefaultTask() {
+    @get:InputFile
+    abstract val apk: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun run() {
+        apk.get().asFile.copyTo(outputDir.file("tv-agent.jar").get().asFile, overwrite = true)
+    }
+}
+
+val bundleAgent = tasks.register<BundleAgent>("bundleAgent") {
+    dependsOn(":tv-agent:assembleDebug")
+    apk.set(project(":tv-agent").layout.buildDirectory.file("outputs/apk/debug/tv-agent-debug.apk"))
+}
+
+androidComponents.onVariants { variant ->
+    variant.sources.assets?.addGeneratedSourceDirectory(bundleAgent, BundleAgent::outputDir)
 }

@@ -1,4 +1,4 @@
-package com.tv.remote
+package com.tvspam.phone
 
 import android.content.Context
 import android.graphics.Color
@@ -9,11 +9,13 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.KeyEvent
 import android.graphics.SurfaceTexture
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
+import android.view.inputmethod.InputMethodManager
 import kotlin.math.hypot
 import android.widget.Button
 import android.widget.EditText
@@ -23,22 +25,26 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.Lifecycle
 import dadb.AdbKeyPair
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
-    private val tv = TvClient()
+    private val tv = TvClient { assets.open("tv-agent.jar").use { it.readBytes() } }
     private val ui = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val keyPair: AdbKeyPair by lazy { adbKeys() }
 
@@ -52,7 +58,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var secResult: TextView
     private lateinit var textField: EditText
     private val remoteButtons = mutableListOf<View>()
-    private var pairedHost: String? = null
+
+    // what we're connected to (kept while reconnecting), and the pairing link to the TV app
+    private class Target(val ip: String, val port: Int, val code: String)
+    private var target: Target? = null
+    private var pairSession: PairSession? = null
+    private var reconnectJob: Job? = null
+    private val linkMutex = Mutex()   // opening and closing links never overlap
 
     // live text mirror state
     @Volatile
@@ -83,6 +95,8 @@ class MainActivity : AppCompatActivity() {
     private val cornerNames = arrayOf("top-left", "top-right", "bottom-right", "bottom-left")
     private var downU = 0f
     private var downV = 0f
+    private var dragging = false
+    private var liveTouch = false
 
     private enum class Quality(val label: String, val w: Int, val h: Int, val bitRate: Int) {
         LOW("Low", 640, 360, 1_500_000),
@@ -116,6 +130,7 @@ class MainActivity : AppCompatActivity() {
         }
         setContentView(root)
         loadCalibration()
+        tv.onLost = { runOnUiThread { onLinkLost() } }
 
         selectTab(0)
         setRemoteEnabled(false)
@@ -141,6 +156,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun selectTab(index: Int) {
+        // close the keyboard, it would squash the mirror
+        currentFocus?.let {
+            it.clearFocus()
+            getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0)
+        }
         tabViews.forEachIndexed { i, v -> v.visibility = if (i == index) View.VISIBLE else View.GONE }
         tabButtons.forEachIndexed { i, b ->
             b.setTypeface(null, if (i == index) Typeface.BOLD else Typeface.NORMAL)
@@ -212,13 +232,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun remotePanel(): View {
         val col = column()
-        col.addView(row(vendorBtn("Power", IR_POWER), vendorBtn("Home", IR_HOME)))
-        col.addView(row(vendorBtn("Vol \u2212", IR_VOL_DOWN), vendorBtn("Mute", IR_MUTE), vendorBtn("Vol +", IR_VOL_UP)))
-        col.addView(centered(vendorBtn("\u25B2", IR_UP)))
-        col.addView(row(vendorBtn("\u25C0", IR_LEFT), vendorBtn("OK", IR_OK), vendorBtn("\u25B6", IR_RIGHT)))
-        col.addView(centered(vendorBtn("\u25BC", IR_DOWN)))
-        col.addView(row(vendorBtn("\u2630 Menu", IR_MENU), vendorBtn("Source", IR_SOURCE), vendorBtn("\u21A9 Back", IR_BACK)))
-        col.addView(row(vendorBtn("F +", IR_FOCUS_PLUS), vendorBtn("F \u2212", IR_FOCUS_MINUS)))
+        col.addView(row(keyBtn("Power", KeyEvent.KEYCODE_POWER), keyBtn("Home", KeyEvent.KEYCODE_HOME)))
+        col.addView(row(keyBtn("Vol \u2212", KeyEvent.KEYCODE_VOLUME_DOWN), keyBtn("Mute", KeyEvent.KEYCODE_VOLUME_MUTE), keyBtn("Vol +", KeyEvent.KEYCODE_VOLUME_UP)))
+        col.addView(centered(keyBtn("\u25B2", KeyEvent.KEYCODE_DPAD_UP)))
+        col.addView(row(keyBtn("\u25C0", KeyEvent.KEYCODE_DPAD_LEFT), keyBtn("OK", KeyEvent.KEYCODE_DPAD_CENTER), keyBtn("\u25B6", KeyEvent.KEYCODE_DPAD_RIGHT)))
+        col.addView(centered(keyBtn("\u25BC", KeyEvent.KEYCODE_DPAD_DOWN)))
+        col.addView(row(keyBtn("\u2630 Menu", KeyEvent.KEYCODE_MENU), keyBtn("Source", KeyEvent.KEYCODE_TV_INPUT), keyBtn("\u21A9 Back", KeyEvent.KEYCODE_BACK)))
+        col.addView(row(keyBtn("F +", KEY_FOCUS_PLUS), keyBtn("F \u2212", KEY_FOCUS_MINUS)))
 
         col.addView(sectionLabel("Text input (live \u2014 mirrors as you type)"))
         textField = EditText(this).apply {
@@ -254,9 +274,9 @@ class MainActivity : AppCompatActivity() {
         // quick controls you need while watching the mirror
         col.addView(
             row(
-                vendorBtn("\u2190 Back", IR_BACK),
-                vendorBtn("\u2302 Home", IR_HOME),
-                vendorBtn("OK", IR_OK),
+                keyBtn("\u2190 Back", KeyEvent.KEYCODE_BACK),
+                keyBtn("\u2302 Home", KeyEvent.KEYCODE_HOME),
+                keyBtn("OK", KeyEvent.KEYCODE_DPAD_CENTER),
             )
         )
         screenTextField = EditText(this).apply {
@@ -267,7 +287,7 @@ class MainActivity : AppCompatActivity() {
             row(
                 screenTextField,
                 plainBtn("Send") { screenSend() },
-                textBtn("\u23CE") { sendVendor(IR_ENTER) },
+                textBtn("\u23CE") { sendKey(KeyEvent.KEYCODE_ENTER) },
             )
         )
         mirrorStatus = TextView(this).apply {
@@ -453,15 +473,27 @@ class MainActivity : AppCompatActivity() {
         when (e.action) {
             MotionEvent.ACTION_DOWN -> {
                 downU = u; downV = v
+                dragging = false
+                val (x, y) = toLogical(u, v)
+                liveTouch = tv.touchDown(x, y)
             }
-            MotionEvent.ACTION_UP -> {
+            MotionEvent.ACTION_MOVE -> {
+                // Ignore finger jitter, or the TV would see a tiny scroll instead of a tap.
+                if (!dragging && hypot((u - downU) * w, (v - downV) * h) < dp(10)) return
+                dragging = true
+                val (x, y) = toLogical(u, v)
+                if (liveTouch) tv.touchMove(x, y)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val (x1, y1) = toLogical(downU, downV)
-                val (x2, y2) = toLogical(u, v)
-                val movedPx = hypot((u - downU) * w, (v - downV) * h)
+                val (x2, y2) = if (dragging) toLogical(u, v) else x1 to y1
+                if (liveTouch) {
+                    tv.touchUp(x2, y2)
+                    return
+                }
                 ui.launch {
                     try {
-                        if (movedPx < dp(10)) tv.run("input tap $x2 $y2")
-                        else tv.run("input swipe $x1 $y1 $x2 $y2 150")
+                        if (dragging) tv.swipe(x1, y1, x2, y2) else tv.tap(x1, y1)
                     } catch (ex: Throwable) {
                         mirrorStatus.text = "Tap failed: ${ex.message}"
                     }
@@ -545,49 +577,121 @@ class MainActivity : AppCompatActivity() {
     // --- connection ---
 
     private fun toggleConnection() {
-        if (tv.isConnected) {
-            stopMirror()
-            ui.launch {
-                val h = pairedHost
-                tv.disconnect()
-                if (h != null) PairClient.unpair(h)
-                pairedHost = null
-                onDisconnected("Disconnected")
-            }
+        if (target != null) {
+            leave("Disconnected")
             return
         }
         ui.launch { connectTo(ipField.text.toString().trim()) }
     }
 
+    /** Disconnect for good (no reconnecting). */
+    private fun leave(message: String) {
+        target = null
+        reconnectJob?.cancel()
+        stopMirror()
+        ui.launch {
+            closeLinks()
+            onDisconnected(message)
+        }
+    }
+
+    // Both run to the end even if the caller is cancelled, so no half-open link is left
+    // behind (the TV would keep showing us as paired).
+    private suspend fun closeLinks() = withContext(NonCancellable) { linkMutex.withLock { dropLinks() } }
+
+    private suspend fun openLinks(t: Target): String? =
+        withContext(NonCancellable) { linkMutex.withLock { dropLinks(); makeLinks(t) } }
+
+    private suspend fun dropLinks() {
+        val s = pairSession
+        pairSession = null
+        s?.close()
+        tv.disconnect()
+    }
+
     private suspend fun connectTo(ip: String) {
-        val p = port()
-        val code = codeField.text.toString().trim()
+        val t = Target(ip, port(), codeField.text.toString().trim())
         connectBtn.isEnabled = false
         try {
-            // If the TV companion app is running, require its pairing code.
-            if (PairClient.isAvailable(ip)) {
-                if (code.isEmpty()) {
-                    onDisconnected("Enter the pairing code shown on the TV")
-                    return
-                }
-                status.text = "Pairing\u2026"
-                if (!PairClient.pair(ip, code)) {
-                    onDisconnected("Wrong pairing code")
-                    return
-                }
-            }
-            status.text = "Connecting to $ip:$p\u2026"
-            tv.connect(ip, keyPair, p)
-            pairedHost = ip
-            status.text = "Connected to $ip:$p"
-            connectBtn.text = "Disconnect"
-            setRemoteEnabled(true)
-            resetTextBuffer()
+            status.text = "Connecting to $ip:${t.port}\u2026"
+            val refused = openLinks(t)
+            if (refused == null) onConnected(t) else onDisconnected(refused)
         } catch (e: Throwable) {
+            closeLinks()
             onDisconnected("Connect failed: ${e.message}")
         } finally {
             connectBtn.isEnabled = true
         }
+    }
+
+    /** Pair and open adb. Returns null, or why the TV refused; throws if it can't be reached. */
+    private suspend fun makeLinks(t: Target): String? {
+        // If the TV app is running, require its pairing code.
+        if (PairSession.isAvailable(t.ip)) {
+            if (t.code.isEmpty()) return "Enter the pairing code shown on the TV"
+            pairSession = PairSession.open(t.ip, t.code) { droppedByTv ->
+                runOnUiThread { if (droppedByTv) leave("Disconnected by the TV") else onLinkLost() }
+            } ?: return "Wrong pairing code"
+        }
+        tv.connect(t.ip, keyPair, t.port)
+        return null
+    }
+
+    private fun onConnected(t: Target) {
+        target = t
+        status.text = "Connected to ${t.ip}:${t.port}"
+        connectBtn.text = "Disconnect"
+        setRemoteEnabled(true)
+        resetTextBuffer()
+    }
+
+    /** The link broke without anyone asking for it: restore it, or wait for [onStart]. */
+    private fun onLinkLost() {
+        val t = target ?: return
+        if (reconnectJob?.isActive == true) return
+        setRemoteEnabled(false)
+        status.text = "Connection lost \u2014 reconnecting\u2026"
+        connectBtn.text = "Cancel"
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            ui.launch { closeLinks() }
+            return
+        }
+        reconnectJob = ui.launch {
+            while (true) {
+                try {
+                    val refused = openLinks(t)
+                    ensureActive()
+                    if (refused == null) {
+                        onConnected(t)
+                    } else {
+                        target = null
+                        stopMirror()
+                        onDisconnected(refused)
+                    }
+                    return@launch
+                } catch (e: CancellationException) {
+                    closeLinks()   // we may have been cancelled just after it connected
+                    throw e
+                } catch (_: Throwable) {
+                    delay(2000)
+                }
+            }
+        }
+    }
+
+    /** Back from the background: the sockets may have died while the phone slept. */
+    override fun onStart() {
+        super.onStart()
+        if (target == null) return
+        ui.launch {
+            reconnectJob?.join()   // cancelled by onStop, may still be cleaning up
+            if (!tv.isAlive()) onLinkLost()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        reconnectJob?.cancel()   // don't retry in the background
     }
 
     private fun onDisconnected(message: String) {
@@ -648,12 +752,12 @@ class MainActivity : AppCompatActivity() {
 
     // --- remote ---
 
-    private fun sendVendor(code: Int) {
+    private fun sendKey(code: Int) {
         ui.launch {
             try {
-                tv.vendorKey(code)
+                tv.key(code)
             } catch (e: Throwable) {
-                onDisconnected("Send failed: ${e.message}")
+                onLinkLost()
             }
         }
     }
@@ -675,16 +779,16 @@ class MainActivity : AppCompatActivity() {
         val deletes = sentText.length - prefix
         val inserts = current.substring(prefix)
         try {
-            if (deletes > 0) tv.vendorKey(IR_DEL, deletes)
+            if (deletes > 0) tv.key(KeyEvent.KEYCODE_DEL, deletes)
             if (inserts.isNotEmpty()) tv.typeText(inserts)
             sentText = current
         } catch (e: Throwable) {
-            onDisconnected("Send failed: ${e.message}")
+            onLinkLost()
         }
     }
 
     private fun onEnter() {
-        sendVendor(IR_ENTER)
+        sendKey(KeyEvent.KEYCODE_ENTER)
         resetTextBuffer()   // the TV field usually changes after Enter
     }
 
@@ -762,11 +866,11 @@ class MainActivity : AppCompatActivity() {
         setPadding(dp(16), dp(16), dp(16), dp(16))
     }
 
-    private fun vendorBtn(label: String, linuxCode: Int): Button {
+    private fun keyBtn(label: String, keyCode: Int): Button {
         val b = Button(this).apply {
             text = label
             layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
-            setOnClickListener { sendVendor(linuxCode) }
+            setOnClickListener { sendKey(keyCode) }
         }
         remoteButtons.add(b)
         return b
@@ -817,32 +921,13 @@ class MainActivity : AppCompatActivity() {
         mirror?.stop()
         mirrorSurface?.release()
         ui.cancel()
-        CoroutineScope(Dispatchers.IO).launch { tv.disconnect() }
+        CoroutineScope(Dispatchers.IO).launch { closeLinks() }
     }
 
     companion object {
-        // Every button is sent as a raw Linux input code via sendevent, not `input
-        // keyevent` (which starts a JVM per press, ~1.5 s on this projector). These are
-        // the standard Linux key codes the IR uinput device declares; F+/F-/Source were
-        // captured from the physical remote.
-        private const val IR_POWER = 116        // KEY_POWER (standard; rarely used)
-        private const val IR_HOME = 3           // KEY_2 -> Home (vendor-remapped)
-        private const val IR_VOL_DOWN = 114     // KEY_VOLUMEDOWN
-        private const val IR_MUTE = 113         // KEY_MUTE
-        private const val IR_VOL_UP = 115       // KEY_VOLUMEUP
-        private const val IR_UP = 103           // KEY_UP
-        private const val IR_DOWN = 108         // KEY_DOWN
-        private const val IR_LEFT = 105         // KEY_LEFT
-        private const val IR_RIGHT = 106        // KEY_RIGHT
-        // Back/Menu/OK are vendor-remapped (captured from the physical remote).
-        private const val IR_OK = 23            // KEY_I  -> OK/select
-        private const val IR_MENU = 82          // KEY_KP0 -> Menu
-        private const val IR_BACK = 4           // KEY_3  -> Back
-        private const val IR_ENTER = 23         // use OK/select to submit text fields
-        private const val IR_DEL = 14           // KEY_BACKSPACE
-        private const val IR_FOCUS_PLUS = 134   // KEY_OPEN  -> focus +
-        private const val IR_FOCUS_MINUS = 135  // KEY_PASTE -> focus -
-        private const val IR_SOURCE = 178       // KEY_SCROLLDOWN -> source menu
+        // Focus +/- on the projector's own remote are these keys.
+        private const val KEY_FOCUS_PLUS = KeyEvent.KEYCODE_F4
+        private const val KEY_FOCUS_MINUS = KeyEvent.KEYCODE_F5
 
         private const val MIRROR_W = 1280       // logical TV resolution for input tap/swipe
         private const val MIRROR_H = 720

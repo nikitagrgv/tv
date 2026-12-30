@@ -1,4 +1,4 @@
-package com.tv.remote
+package com.tvspam.phone
 
 /**
  * BadBox proxy-malware scan & cleanup, driven over adb from the phone.

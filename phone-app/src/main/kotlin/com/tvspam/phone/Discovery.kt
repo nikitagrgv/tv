@@ -1,4 +1,4 @@
-package com.tv.remote
+package com.tvspam.phone
 
 import dadb.AdbKeyPair
 import dadb.Dadb

@@ -4,12 +4,12 @@ plugins {
 }
 
 android {
-    namespace = "com.tv.companion"
+    namespace = "com.tvspam.tv"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
 
     defaultConfig {
-        applicationId = "com.tv.companion"
+        applicationId = "com.tvspam.tv"
         minSdk = 26
         // Target 30 (the projector's API level): keeps the foreground service simple
         // (no API-34 foregroundServiceType requirement).

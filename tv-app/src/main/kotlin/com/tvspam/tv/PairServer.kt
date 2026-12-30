@@ -1,10 +1,11 @@
-package com.tv.companion
+package com.tvspam.tv
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.PrintWriter
 import java.net.ServerSocket
@@ -13,10 +14,13 @@ import java.net.Socket
 /**
  * Tiny line-based pairing server the phone talks to before it uses adb.
  *
- * Protocol (one request per connection, newline-terminated):
- *   PAIR <code>  -> "OK" and remembers the phone as paired, or "NO"
- *   UNPAIR       -> "OK" and forgets the paired phone
- *   STATUS       -> "PAIRED <ip>" or "IDLE"
+ * Protocol (newline-terminated):
+ *   PAIR <code>  -> "OK", or "NO" and the connection closes
+ *   STATUS       -> "PAIRED <ip>" or "IDLE", and the connection closes
+ *
+ * After "OK" the connection stays open and the phone counts as paired only while it does:
+ * it must send PING (answered "PONG") at least every [SESSION_TIMEOUT_MS], and sends UNPAIR
+ * to leave. The TV sends "BYE" before dropping a phone on purpose.
  *
  * Callbacks fire on the main thread.
  */
@@ -34,6 +38,10 @@ class PairServer(
     @Volatile
     var pairedIp: String? = null
         private set
+
+    /** Connection of the paired phone. */
+    @Volatile
+    private var session: Socket? = null
 
     private var badAttempts = 0
 
@@ -58,6 +66,7 @@ class PairServer(
     private suspend fun handle(socket: Socket) {
         socket.use {
             try {
+                socket.soTimeout = SESSION_TIMEOUT_MS
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
                 val writer = PrintWriter(socket.getOutputStream(), true)
                 val line = reader.readLine()?.trim() ?: return
@@ -66,21 +75,14 @@ class PairServer(
                     line.startsWith("PAIR ") -> {
                         val code = line.removePrefix("PAIR ").trim()
                         if (code == expectedCode()) {
-                            pairedIp = ip
                             badAttempts = 0
-                            writer.println("OK")
-                            withContext(Dispatchers.Main) { onPaired(ip) }
+                            runSession(socket, reader, writer, ip)
                         } else {
                             badAttempts++
                             writer.println("NO")
                             val n = badAttempts
                             withContext(Dispatchers.Main) { onBadAttempt(n) }
                         }
-                    }
-                    line == "UNPAIR" -> {
-                        pairedIp = null
-                        writer.println("OK")
-                        withContext(Dispatchers.Main) { onUnpaired() }
                     }
                     line == "STATUS" -> {
                         writer.println(pairedIp?.let { "PAIRED $it" } ?: "IDLE")
@@ -92,8 +94,37 @@ class PairServer(
         }
     }
 
+    /** Stay with a paired phone until it leaves, goes silent, or is replaced or dropped. */
+    private suspend fun runSession(socket: Socket, reader: BufferedReader, writer: PrintWriter, ip: String) {
+        val previous = session
+        session = socket
+        pairedIp = ip
+        previous?.close()
+        writer.println("OK")
+        withContext(Dispatchers.Main) { onPaired(ip) }
+        try {
+            while (reader.readLine()?.trim() == "PING") writer.println("PONG")
+        } catch (_: IOException) {
+            // timed out or broken: the phone is gone
+        }
+        if (session === socket) {
+            session = null
+            pairedIp = null
+            withContext(Dispatchers.Main) { onUnpaired() }
+        }
+    }
+
     fun dropPairing() {
+        val s = session
+        session = null
         pairedIp = null
+        scope.launch(Dispatchers.IO) {
+            try {
+                s?.getOutputStream()?.write("BYE\n".toByteArray())
+                s?.close()
+            } catch (_: IOException) {
+            }
+        }
         scope.launch(Dispatchers.Main) { onUnpaired() }
     }
 
@@ -107,5 +138,13 @@ class PairServer(
         } catch (_: Throwable) {
         }
         serverSocket = null
+        try {
+            session?.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private companion object {
+        const val SESSION_TIMEOUT_MS = 12_000   // the phone pings every 4 s
     }
 }
