@@ -8,6 +8,7 @@ import dadb.Dadb
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.io.IOException
 
 /**
  * Thin wrapper around a dadb connection to the TV's adbd (Wi-Fi, port 5555).
@@ -93,6 +94,18 @@ class TvClient(private val agentJar: () -> ByteArray) {
         }
     }
 
+    /** Open a web link on the TV. YouTube videos open in the TV's YouTube app if it's there. */
+    suspend fun openLink(url: String) {
+        val view = "am start -a android.intent.action.VIEW -d "
+        val video = YOUTUBE.find(url)?.groupValues?.get(1)
+        if (video != null) {
+            val out = run(view + "'https://www.youtube.com/watch?v=$video' -p com.google.android.youtube.tv 2>&1")
+            if ("Error" !in out) return
+        }
+        val out = run(view + "'" + url.replace("'", "%27") + "' 2>&1")
+        if ("Error" in out) throw IOException(out.lines().first { "Error" in it })
+    }
+
     private suspend fun typeLine(line: String) {
         val a = agent
         if (a != null) {
@@ -133,5 +146,6 @@ class TvClient(private val agentJar: () -> ByteArray) {
 
     private companion object {
         const val CONNECT_TIMEOUT_MS = 4000
+        val YOUTUBE = Regex("""^https?://(?:(?:www|m|music)\.)?(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/)|youtu\.be/)([\w-]{11})""")
     }
 }

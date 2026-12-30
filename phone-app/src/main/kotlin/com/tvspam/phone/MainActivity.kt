@@ -1,10 +1,18 @@
 package com.tvspam.phone
 
+import android.Manifest
+import android.app.ActivityManager
+import android.content.ActivityNotFoundException
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Typeface
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -23,6 +31,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
@@ -40,13 +49,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
     private val tv = TvClient { assets.open("tv-agent.jar").use { it.readBytes() } }
     private val ui = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    private val keyPair: AdbKeyPair by lazy { adbKeys() }
+    private val keyPair: AdbKeyPair by lazy { AdbKeys.load(this) }
 
     private lateinit var ipField: EditText
     private lateinit var portField: EditText
@@ -56,6 +64,8 @@ class MainActivity : AppCompatActivity() {
     private var searchJob: Job? = null
     private lateinit var status: TextView
     private lateinit var secResult: TextView
+    private lateinit var tunnelBtn: Button
+    private lateinit var tunnelStatus: TextView
     private lateinit var textField: EditText
     private val remoteButtons = mutableListOf<View>()
 
@@ -64,6 +74,8 @@ class MainActivity : AppCompatActivity() {
     private var target: Target? = null
     private var pairSession: PairSession? = null
     private var reconnectJob: Job? = null
+    private val tunnel = TunnelMonitor(this) { renderTunnel() }
+    private var pendingLink: String? = null   // shared to us, opens on the TV once connected
     private val linkMutex = Mutex()   // opening and closing links never overlap
 
     // live text mirror state
@@ -134,8 +146,82 @@ class MainActivity : AppCompatActivity() {
 
         selectTab(0)
         setRemoteEnabled(false)
-        doSearch(autoConnect = false)   // try to find the TV on launch
+        if (savedInstanceState != null || !handleShare(intent)) {
+            doSearch(autoConnect = false)   // try to find the TV on launch
+        }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShare(intent)
+    }
+
+    // --- share a link to the TV ---
+
+    private fun handleShare(intent: Intent): Boolean {
+        if (intent.action != Intent.ACTION_SEND) return false
+        val url = Regex("""https?://\S+""").find(intent.getStringExtra(Intent.EXTRA_TEXT) ?: "")?.value
+        if (url == null) {
+            toast("There is no link in what you shared")
+            return false
+        }
+        pendingLink = url
+        if (target != null) {
+            openPendingLink()   // while reconnecting it stays pending
+        } else {
+            searchJob?.cancel()
+            ui.launch { connectTo(ipField.text.toString().trim()) }
+        }
+        return true
+    }
+
+    private fun openPendingLink() {
+        val url = pendingLink ?: return
+        if (!tv.isConnected) return
+        pendingLink = null
+        ui.launch {
+            try {
+                tv.openLink(url)
+                toast("Opened on the TV")
+            } catch (e: Throwable) {
+                toast("Couldn't open it on the TV: ${e.message}")
+            }
+        }
+    }
+
+    // --- TV internet through this phone ---
+
+    private fun toggleTunnel() {
+        if (tunnel.state != null) {
+            TunnelService.stop(this)
+            return
+        }
+        tunnel.lastMessage = null
+        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
+        TunnelService.start(this, ipField.text.toString().trim(), port())
+        // Without this, Android may cut the network or kill the tunnel once the screen is off.
+        if (!getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)) {
+            try {
+                startActivity(
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+                )
+            } catch (e: ActivityNotFoundException) {
+                toast("Turn off battery optimization for tvspam in the phone's settings")
+            }
+        }
+    }
+
+    private fun renderTunnel() {
+        val state = tunnel.state
+        tunnelBtn.text = if (state != null) "Stop" else "Share this phone's internet with the TV"
+        val restricted = getSystemService(ActivityManager::class.java).isBackgroundRestricted
+        tunnelStatus.text = state ?: tunnel.lastMessage
+            ?: if (restricted) "The phone restricts tvspam in the background: allow it in the app's battery settings"
+            else if (TunnelService.usesVpn(this)) "The TV will use this phone's VPN"
+            else "No VPN for tvspam right now: turn it on, and allow tvspam in the VPN app"
+    }
+
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_LONG).show()
 
     // --- tabs ---
 
@@ -175,12 +261,12 @@ class MainActivity : AppCompatActivity() {
 
         ipField = EditText(this).apply {
             hint = "TV IP"
-            setText("192.168.0.104")
+            setText(prefs().getString("ip", "192.168.0.104"))
             layoutParams = LinearLayout.LayoutParams(0, wrap, 3f)
         }
         portField = EditText(this).apply {
             hint = "Port"
-            setText("5555")
+            setText(prefs().getInt("port", 5555).toString())
             inputType = InputType.TYPE_CLASS_NUMBER
             layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
         }
@@ -193,6 +279,7 @@ class MainActivity : AppCompatActivity() {
 
         codeField = EditText(this).apply {
             hint = "Pairing code shown on TV (if running)"
+            setText(prefs().getString("code", ""))
             inputType = InputType.TYPE_CLASS_NUMBER
             layoutParams = LinearLayout.LayoutParams(match, wrap)
         }
@@ -210,6 +297,15 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(8), 0, dp(8))
         }
         col.addView(status)
+
+        col.addView(sectionLabel("TV internet through this phone"))
+        tunnelBtn = Button(this).apply {
+            layoutParams = LinearLayout.LayoutParams(match, wrap)
+            setOnClickListener { toggleTunnel() }
+        }
+        col.addView(tunnelBtn)
+        tunnelStatus = TextView(this).apply { setPadding(0, dp(4), 0, dp(8)) }
+        col.addView(tunnelStatus)
 
         col.addView(sectionLabel("Security \u2014 BadBox"))
         col.addView(
@@ -639,10 +735,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun onConnected(t: Target) {
         target = t
+        prefs().edit().putString("ip", t.ip).putInt("port", t.port).putString("code", t.code).apply()
         status.text = "Connected to ${t.ip}:${t.port}"
         connectBtn.text = "Disconnect"
         setRemoteEnabled(true)
         resetTextBuffer()
+        openPendingLink()
     }
 
     /** The link broke without anyone asking for it: restore it, or wait for [onStart]. */
@@ -682,6 +780,7 @@ class MainActivity : AppCompatActivity() {
     /** Back from the background: the sockets may have died while the phone slept. */
     override fun onStart() {
         super.onStart()
+        tunnel.start()
         if (target == null) return
         ui.launch {
             reconnectJob?.join()   // cancelled by onStop, may still be cleaning up
@@ -691,6 +790,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        tunnel.stop()
         reconnectJob?.cancel()   // don't retry in the background
     }
 
@@ -846,17 +946,6 @@ class MainActivity : AppCompatActivity() {
         sb.append("${if (r.spoof) "[!]" else "[ ]"} model = ${r.model}\n")
         sb.append("\nVERDICT: ${r.verdict}")
         return sb.toString()
-    }
-
-    // --- adb keys ---
-
-    private fun adbKeys(): AdbKeyPair {
-        val priv = File(filesDir, "adbkey")
-        val pub = File(filesDir, "adbkey.pub")
-        if (!priv.exists() || !pub.exists()) {
-            AdbKeyPair.generate(priv, pub)
-        }
-        return AdbKeyPair.read(priv, pub)
     }
 
     // --- view helpers ---

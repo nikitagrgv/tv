@@ -23,6 +23,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var codeView: TextView
     private lateinit var statusView: TextView
     private lateinit var disconnectBtn: Button
+    private lateinit var tunnelView: TextView
+    private lateinit var tunnelBtn: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -77,18 +79,39 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(disconnectBtn)
 
+        tunnelView = TextView(this).apply {
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#81C784"))
+            setPadding(0, dp(24), 0, 0)
+        }
+        root.addView(tunnelView)
+        tunnelBtn = Button(this).apply {
+            text = "Use the TV's own internet"
+            setOnClickListener { TunnelVpnService.instance?.disconnect() }
+        }
+        root.addView(tunnelBtn)
+
         setContentView(root)
 
-        startForegroundService(Intent(this, PairingService::class.java))
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (PairingService.instance == null) {
+            startServiceInsistently(Intent(this, PairingService::class.java))
+        }
     }
 
     override fun onStart() {
         super.onStart()
+        TunnelState.listener = { render() }
         PairingState.listener = { render() }   // renders immediately and on each change
     }
 
     override fun onStop() {
         PairingState.listener = null
+        TunnelState.listener = null
         super.onStop()
     }
 
@@ -104,6 +127,9 @@ class MainActivity : AppCompatActivity() {
             }
         )
         disconnectBtn.visibility = if (s.pairedIp != null) View.VISIBLE else View.GONE
+        tunnelView.text = TunnelState.message
+        tunnelView.visibility = if (TunnelState.message != null) View.VISIBLE else View.GONE
+        tunnelBtn.visibility = tunnelView.visibility
     }
 
     private fun localIps(): String {

@@ -10,7 +10,7 @@ android {
 
     defaultConfig {
         applicationId = "com.tvspam.tv"
-        minSdk = 26
+        minSdk = 29   // required by hev-socks5-tunnel
         // Target 30 (the projector's API level): keeps the foreground service simple
         // (no API-34 foregroundServiceType requirement).
         targetSdk = 30
@@ -34,6 +34,8 @@ android {
 }
 
 dependencies {
+    // VPN packets -> SOCKS5, see libs/README.md
+    implementation(files("libs/hev-socks5-tunnel-2.21.0.aar"))
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")

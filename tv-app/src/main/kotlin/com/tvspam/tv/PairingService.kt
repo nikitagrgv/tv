@@ -97,7 +97,7 @@ class PairingService : Service() {
         instance = null
         server?.stop()
         scope.cancel()
-        PairingState.reset()
+        PairingState.waiting()
         super.onDestroy()
     }
 
