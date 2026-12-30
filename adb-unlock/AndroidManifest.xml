@@ -1,10 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.tvunlock.adb"
-    android:versionCode="1"
-    android:versionName="1.0">
+    android:versionCode="2"
+    android:versionName="1.1">
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="30" />
+
+    <!-- Android 11 hides other packages by default. Declare the ones we scan for so
+         getApplicationInfo()/getApplicationEnabledSetting() can see them. -->
+    <queries>
+        <package android:name="com.android.umanalytics.yiyou" />
+        <package android:name="com.android.umanalytics.kege" />
+        <package android:name="com.android.sysapp" />
+        <package android:name="com.cloudmedia.testapk" />
+        <package android:name="com.google.adtest" />
+        <package android:name="com.fotas.wanapp" />
+    </queries>
 
     <!-- The only permission. On a locked "user" build Android refuses to grant this
          to a sideloaded app, and every write below throws SecurityException and changes

@@ -1,8 +1,15 @@
 # TV ADB Unlock
 
-A tiny single-activity Android app that enables ADB on cheap Android projectors / TV boxes
-(tested target: Allwinner **H713M_F11max**, Android 11) whose firmware hides or breaks the
-Developer options page so ADB cannot be turned on from the menus.
+A tiny single-activity Android app for cheap Android projectors / TV boxes (tested target:
+Allwinner **H713M_F11max**, Android 11). It does two things on launch:
+
+1. **Scans for BadBox malware** — checks whether the known dropper/backdoor packages
+   (`com.android.umanalytics.yiyou`, `com.android.sysapp`, `com.cloudmedia.testapk`,
+   `com.google.adtest`/`com.fotas.wanapp`, …) are installed and **ACTIVE / disabled / absent**,
+   and flags the fake Google `ADT-3` model spoof. Detection only — removal is done from the PC
+   over adb (`pm disable-user --user 0 <pkg>` + `pm clear <pkg>`), which a sandboxed app can't do.
+2. **Enables ADB** when the firmware's Developer options are hidden or broken, by writing the
+   secure-settings keys below.
 
 ## How it works
 
@@ -35,9 +42,12 @@ Output: `TV-ADB-Unlock.apk` (debug-signed). Intermediates go in `build/` (git-ig
 
 ## Use
 
-1. Copy `TV-ADB-Unlock.apk` to a FAT32 USB stick, open it in the projector's file manager,
-   install (allow unknown sources).
-2. Launch **TV ADB Unlock**. Read the on-screen result.
+First time (no adb yet): copy `TV-ADB-Unlock.apk` to a FAT32 USB stick, open it in the
+projector's file manager, install (allow unknown sources). Once adb is up you can skip the stick
+and reinstall over the network: `adb install -r TV-ADB-Unlock.apk`.
+
+1. Install the APK (USB stick first time, or `adb install -r` afterwards).
+2. Launch **TV ADB Unlock**. Read the on-screen result (BadBox scan + ADB status).
 3. If it says SUCCESS, from the PC:
    ```
    adb mdns services        # find the _adb-tls-connect._tcp port
