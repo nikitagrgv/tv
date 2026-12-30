@@ -29,10 +29,12 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var ipField: EditText
     private lateinit var portField: EditText
+    private lateinit var codeField: EditText
     private lateinit var connectBtn: Button
     private lateinit var status: TextView
     private lateinit var secResult: TextView
     private val remoteButtons = mutableListOf<View>()
+    private var pairedHost: String? = null
 
     private val tabButtons = mutableListOf<Button>()
     private val tabViews = mutableListOf<View>()
@@ -114,6 +116,13 @@ class MainActivity : AppCompatActivity() {
         }
         col.addView(row(ipField, portField, connectBtn))
 
+        codeField = EditText(this).apply {
+            hint = "Pairing code shown on TV (if running)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            layoutParams = LinearLayout.LayoutParams(match, wrap)
+        }
+        col.addView(codeField)
+
         col.addView(Button(this).apply {
             text = "Search LAN"
             layoutParams = LinearLayout.LayoutParams(match, wrap)
@@ -174,7 +183,10 @@ class MainActivity : AppCompatActivity() {
     private fun toggleConnection() {
         if (tv.isConnected) {
             ui.launch {
+                val h = pairedHost
                 tv.disconnect()
+                if (h != null) PairClient.unpair(h)
+                pairedHost = null
                 onDisconnected("Disconnected")
             }
             return
@@ -184,10 +196,24 @@ class MainActivity : AppCompatActivity() {
 
     private suspend fun connectTo(ip: String) {
         val p = port()
-        status.text = "Connecting to $ip:$p\u2026"
+        val code = codeField.text.toString().trim()
         connectBtn.isEnabled = false
         try {
+            // If the TV companion app is running, require its pairing code.
+            if (PairClient.isAvailable(ip)) {
+                if (code.isEmpty()) {
+                    onDisconnected("Enter the pairing code shown on the TV")
+                    return
+                }
+                status.text = "Pairing\u2026"
+                if (!PairClient.pair(ip, code)) {
+                    onDisconnected("Wrong pairing code")
+                    return
+                }
+            }
+            status.text = "Connecting to $ip:$p\u2026"
             tv.connect(ip, keyPair, p)
+            pairedHost = ip
             status.text = "Connected to $ip:$p"
             connectBtn.text = "Disconnect"
             setRemoteEnabled(true)
