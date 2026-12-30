@@ -7,6 +7,9 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
@@ -51,6 +54,13 @@ class MainActivity : AppCompatActivity() {
     private var suppressWatcher = false
     private var sentText = ""
     private val textMutex = Mutex()
+
+    // screen mirror state
+    private var mirror: ScreenMirror? = null
+    private lateinit var surfaceView: SurfaceView
+    private lateinit var mirrorStatus: TextView
+    @Volatile
+    private var wantMirror = false
 
     private val tabButtons = mutableListOf<Button>()
     private val tabViews = mutableListOf<View>()
@@ -205,18 +215,65 @@ class MainActivity : AppCompatActivity() {
 
     private fun screenPanel(): View {
         val col = column()
-        col.addView(TextView(this).apply {
-            text = "Screen mirroring \u2014 coming in Phase 3.\n\n" +
-                "This tab will show the TV screen live and let you tap and type directly on it."
-            setPadding(0, dp(24), 0, 0)
-        })
-        return ScrollView(this).apply { addView(col) }
+        col.addView(
+            row(
+                textBtn("Start mirror") { startMirror() },
+                textBtn("Stop") { stopMirror() },
+            )
+        )
+        mirrorStatus = TextView(this).apply {
+            text = "Screen mirror idle"
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        col.addView(mirrorStatus)
+        surfaceView = SurfaceView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(match, 0, 1f)
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(h: SurfaceHolder) {
+                    if (wantMirror) actuallyStartMirror(h.surface)
+                }
+
+                override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, ht: Int) {}
+
+                override fun surfaceDestroyed(h: SurfaceHolder) {
+                    mirror?.stop()
+                    mirror = null
+                }
+            })
+        }
+        col.addView(surfaceView)
+        return col
+    }
+
+    private fun startMirror() {
+        if (!tv.isConnected) {
+            mirrorStatus.text = "Connect first."
+            return
+        }
+        wantMirror = true
+        val surface = surfaceView.holder.surface
+        if (surface != null && surface.isValid) actuallyStartMirror(surface)
+        else mirrorStatus.text = "Preparing\u2026"
+    }
+
+    private fun actuallyStartMirror(surface: Surface) {
+        mirror?.stop()
+        mirror = ScreenMirror(tv, surface, 1280, 720) { s -> runOnUiThread { mirrorStatus.text = s } }
+        mirror?.start()
+    }
+
+    private fun stopMirror() {
+        wantMirror = false
+        mirror?.stop()
+        mirror = null
+        mirrorStatus.text = "Screen mirror stopped"
     }
 
     // --- connection ---
 
     private fun toggleConnection() {
         if (tv.isConnected) {
+            stopMirror()
             ui.launch {
                 val h = pairedHost
                 tv.disconnect()
@@ -484,6 +541,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mirror?.stop()
         ui.cancel()
         CoroutineScope(Dispatchers.IO).launch { tv.disconnect() }
     }

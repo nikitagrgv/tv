@@ -1,6 +1,7 @@
 package com.tv.remote
 
 import dadb.AdbKeyPair
+import dadb.AdbStream
 import dadb.Dadb
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -41,6 +42,15 @@ class TvClient {
     suspend fun run(command: String): String = withContext(Dispatchers.IO) {
         val d = dadb ?: throw IllegalStateException("Not connected")
         d.shell(command).output
+    }
+
+    /**
+     * Open a raw exec stream (binary-safe, no PTY) for streaming commands such as
+     * screenrecord. Blocking; call from a dedicated thread.
+     */
+    fun openExecBlocking(command: String): AdbStream {
+        val d = dadb ?: throw IllegalStateException("Not connected")
+        return d.open("exec:$command")
     }
 
     /** Inject a key event by Android keycode. */
