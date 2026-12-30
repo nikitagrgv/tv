@@ -27,11 +27,12 @@ object Discovery {
     suspend fun find(keyPair: AdbKeyPair, port: Int = 5555): List<Device> = withContext(Dispatchers.IO) {
         val base = subnetBase() ?: return@withContext emptyList()
 
+        val own = localIpv4s()
         val openIps = coroutineScope {
             (1..254).map { i ->
                 async {
                     val ip = base + i
-                    if (portOpen(ip, port, 300)) ip else null
+                    if (ip !in own && portOpen(ip, port, 300)) ip else null
                 }
             }.awaitAll().filterNotNull()
         }
@@ -59,6 +60,21 @@ object Discovery {
         }
     } catch (e: Throwable) {
         false
+    }
+
+    /** All of this device's own IPv4 addresses, so the scan won't list itself. */
+    private fun localIpv4s(): Set<String> {
+        val set = HashSet<String>()
+        try {
+            for (ni in NetworkInterface.getNetworkInterfaces()) {
+                if (!ni.isUp || ni.isLoopback) continue
+                for (addr in ni.inetAddresses) {
+                    if (addr is Inet4Address) addr.hostAddress?.let { set.add(it) }
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        return set
     }
 
     /** First site-local IPv4 as a /24 base like "192.168.0." */

@@ -1,16 +1,20 @@
 package com.tv.remote
 
+import android.content.Context
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Typeface
 import android.os.Bundle
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import kotlin.math.hypot
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -64,6 +68,15 @@ class MainActivity : AppCompatActivity() {
     private var quality = Quality.MED
     private val qualityButtons = mutableListOf<Button>()
 
+    // tap de-warp: maps a tap in the (keystone-warped) mirror to logical TV coords
+    private var tapMatrix: Matrix? = null
+    private val calibCorners = FloatArray(8)     // 4 normalized src corners when calibrating
+    private var calibrating = false
+    private var calibIndex = 0
+    private val cornerNames = arrayOf("top-left", "top-right", "bottom-right", "bottom-left")
+    private var downU = 0f
+    private var downV = 0f
+
     private enum class Quality(val label: String, val w: Int, val h: Int, val bitRate: Int) {
         LOW("Low", 640, 360, 1_500_000),
         MED("Medium", 960, 540, 4_000_000),
@@ -95,6 +108,7 @@ class MainActivity : AppCompatActivity() {
             addView(content)
         }
         setContentView(root)
+        loadCalibration()
 
         selectTab(0)
         setRemoteEnabled(false)
@@ -242,8 +256,15 @@ class MainActivity : AppCompatActivity() {
             )
         )
         updateQualityButtons()
+        col.addView(
+            row(
+                textBtn("Calibrate taps") { startCalibration() },
+                textBtn("Reset calib") { resetCalibration() },
+            )
+        )
         surfaceView = SurfaceView(this).apply {
             layoutParams = LinearLayout.LayoutParams(match, 0, 1f)
+            setOnTouchListener { _, e -> handleTouch(e); true }
             holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(h: SurfaceHolder) {
                     if (wantMirror) actuallyStartMirror(h.surface)
@@ -313,6 +334,104 @@ class MainActivity : AppCompatActivity() {
             b.setTypeface(null, if (i == selected) Typeface.BOLD else Typeface.NORMAL)
         }
     }
+
+    // --- screen taps (with keystone de-warp) ---
+
+    private fun handleTouch(e: MotionEvent) {
+        val w = surfaceView.width.toFloat()
+        val h = surfaceView.height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val u = (e.x / w).coerceIn(0f, 1f)
+        val v = (e.y / h).coerceIn(0f, 1f)
+
+        if (calibrating) {
+            if (e.action == MotionEvent.ACTION_DOWN) recordCalibCorner(u, v)
+            return
+        }
+        if (!tv.isConnected) return
+        when (e.action) {
+            MotionEvent.ACTION_DOWN -> {
+                downU = u; downV = v
+            }
+            MotionEvent.ACTION_UP -> {
+                val (x1, y1) = toLogical(downU, downV)
+                val (x2, y2) = toLogical(u, v)
+                val movedPx = hypot((u - downU) * w, (v - downV) * h)
+                ui.launch {
+                    try {
+                        if (movedPx < dp(10)) tv.run("input tap $x2 $y2")
+                        else tv.run("input swipe $x1 $y1 $x2 $y2 150")
+                    } catch (ex: Throwable) {
+                        mirrorStatus.text = "Tap failed: ${ex.message}"
+                    }
+                }
+            }
+        }
+    }
+
+    /** Map a normalized mirror point (0..1) to logical TV pixels. */
+    private fun toLogical(u: Float, v: Float): Pair<Int, Int> {
+        val m = tapMatrix
+        return if (m != null) {
+            val pt = floatArrayOf(u, v)
+            m.mapPoints(pt)
+            pt[0].toInt().coerceIn(0, MIRROR_W - 1) to pt[1].toInt().coerceIn(0, MIRROR_H - 1)
+        } else {
+            (u * MIRROR_W).toInt().coerceIn(0, MIRROR_W - 1) to (v * MIRROR_H).toInt().coerceIn(0, MIRROR_H - 1)
+        }
+    }
+
+    private fun startCalibration() {
+        calibrating = true
+        calibIndex = 0
+        mirrorStatus.text = "Calibrate: tap the ${cornerNames[0]} corner of the TV picture"
+    }
+
+    private fun recordCalibCorner(u: Float, v: Float) {
+        calibCorners[calibIndex * 2] = u
+        calibCorners[calibIndex * 2 + 1] = v
+        calibIndex++
+        if (calibIndex >= 4) {
+            calibrating = false
+            buildTapMatrix()
+            saveCalibration()
+            mirrorStatus.text = "Calibrated \u2014 taps mapped"
+        } else {
+            mirrorStatus.text = "Calibrate: tap the ${cornerNames[calibIndex]} corner"
+        }
+    }
+
+    private fun resetCalibration() {
+        tapMatrix = null
+        calibrating = false
+        prefs().edit().remove(CALIB_KEY).apply()
+        mirrorStatus.text = "Calibration reset (plain/linear taps)"
+    }
+
+    private fun buildTapMatrix() {
+        val dst = floatArrayOf(
+            0f, 0f,
+            MIRROR_W.toFloat(), 0f,
+            MIRROR_W.toFloat(), MIRROR_H.toFloat(),
+            0f, MIRROR_H.toFloat(),
+        )
+        val m = Matrix()
+        tapMatrix = if (m.setPolyToPoly(calibCorners, 0, dst, 0, 4)) m else null
+    }
+
+    private fun saveCalibration() {
+        prefs().edit().putString(CALIB_KEY, calibCorners.joinToString(",")).apply()
+    }
+
+    private fun loadCalibration() {
+        val parts = prefs().getString(CALIB_KEY, null)?.split(",")?.mapNotNull { it.toFloatOrNull() } ?: return
+        if (parts.size == 8) {
+            for (i in 0 until 8) calibCorners[i] = parts[i]
+            buildTapMatrix()
+        }
+    }
+
+    private fun prefs() = getSharedPreferences("tvremote", Context.MODE_PRIVATE)
 
     // --- connection ---
 
@@ -614,5 +733,9 @@ class MainActivity : AppCompatActivity() {
         private const val IR_FOCUS_PLUS = 134   // KEY_OPEN  -> focus +
         private const val IR_FOCUS_MINUS = 135  // KEY_PASTE -> focus -
         private const val IR_SOURCE = 178       // KEY_SCROLLDOWN -> source menu
+
+        private const val MIRROR_W = 1280       // logical TV resolution for input tap/swipe
+        private const val MIRROR_H = 720
+        private const val CALIB_KEY = "screen_calib"
     }
 }
