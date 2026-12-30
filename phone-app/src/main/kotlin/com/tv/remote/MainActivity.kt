@@ -1,5 +1,6 @@
 package com.tv.remote
 
+import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
 import android.view.Gravity
@@ -9,17 +10,21 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import dadb.AdbKeyPair
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
     private val tv = TvClient()
     private val ui = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private val keyPair: AdbKeyPair by lazy { adbKeys() }
 
     private lateinit var ipField: EditText
     private lateinit var connectBtn: Button
@@ -27,17 +32,68 @@ class MainActivity : AppCompatActivity() {
     private lateinit var secResult: TextView
     private val remoteButtons = mutableListOf<View>()
 
+    private val tabButtons = mutableListOf<Button>()
+    private val tabViews = mutableListOf<View>()
+
     private val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
+    private val match = LinearLayout.LayoutParams.MATCH_PARENT
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val root = LinearLayout(this).apply {
+        val tabBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            layoutParams = LinearLayout.LayoutParams(match, 0, 1f)
         }
 
-        // --- connection ---
+        addTab(tabBar, content, "Connection", connectionPanel())
+        addTab(tabBar, content, "Remote", remotePanel())
+        addTab(tabBar, content, "Screen", screenPanel())
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(tabBar)
+            addView(content)
+        }
+        setContentView(root)
+
+        selectTab(0)
+        setRemoteEnabled(false)
+        doSearch(autoConnect = false)   // try to find the TV on launch
+    }
+
+    // --- tabs ---
+
+    private fun addTab(tabBar: LinearLayout, content: LinearLayout, title: String, panel: View) {
+        val index = tabButtons.size
+        val btn = Button(this).apply {
+            text = title
+            layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
+            setOnClickListener { selectTab(index) }
+        }
+        tabButtons.add(btn)
+        tabBar.addView(btn)
+
+        panel.visibility = View.GONE
+        panel.layoutParams = LinearLayout.LayoutParams(match, match)
+        tabViews.add(panel)
+        content.addView(panel)
+    }
+
+    private fun selectTab(index: Int) {
+        tabViews.forEachIndexed { i, v -> v.visibility = if (i == index) View.VISIBLE else View.GONE }
+        tabButtons.forEachIndexed { i, b ->
+            b.setTypeface(null, if (i == index) Typeface.BOLD else Typeface.NORMAL)
+            b.alpha = if (i == index) 1f else 0.6f
+        }
+    }
+
+    // --- tab 1: connection + badbox ---
+
+    private fun connectionPanel(): View {
+        val col = column()
+
         ipField = EditText(this).apply {
             hint = "TV IP"
             setText("192.168.0.104")
@@ -48,27 +104,22 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(wrap, wrap)
             setOnClickListener { toggleConnection() }
         }
-        root.addView(row(ipField, connectBtn))
+        col.addView(row(ipField, connectBtn))
+
+        col.addView(Button(this).apply {
+            text = "Search LAN"
+            layoutParams = LinearLayout.LayoutParams(match, wrap)
+            setOnClickListener { doSearch(autoConnect = true) }
+        })
 
         status = TextView(this).apply {
             text = "Disconnected"
             setPadding(0, dp(8), 0, dp(8))
         }
-        root.addView(status)
+        col.addView(status)
 
-        // --- remote ---
-        root.addView(sectionLabel("Remote"))
-        root.addView(row(remoteBtn("\u23FB Power", KEY_POWER), remoteBtn("Home", KEY_HOME)))
-        root.addView(row(remoteBtn("Vol \u2212", KEY_VOL_DOWN), remoteBtn("Mute", KEY_MUTE), remoteBtn("Vol +", KEY_VOL_UP)))
-        root.addView(centered(remoteBtn("\u25B2", KEY_UP)))
-        root.addView(row(remoteBtn("\u25C0", KEY_LEFT), remoteBtn("OK", KEY_OK), remoteBtn("\u25B6", KEY_RIGHT)))
-        root.addView(centered(remoteBtn("\u25BC", KEY_DOWN)))
-        root.addView(row(remoteBtn("\u2630 Menu", KEY_MENU), remoteBtn("Source", KEY_SOURCE), remoteBtn("\u21A9 Back", KEY_BACK)))
-        root.addView(row(remoteBtn("F +", KEY_F_PLUS), remoteBtn("F \u2212", KEY_F_MINUS)))
-
-        // --- security ---
-        root.addView(sectionLabel("Security \u2014 BadBox"))
-        root.addView(
+        col.addView(sectionLabel("Security \u2014 BadBox"))
+        col.addView(
             row(
                 Button(this).apply { text = "Scan"; setOnClickListener { doScan() } },
                 Button(this).apply { text = "Clean"; setOnClickListener { doClean() } },
@@ -79,10 +130,35 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.MONOSPACE
             textSize = 12f
         }
-        root.addView(secResult)
+        col.addView(secResult)
 
-        setContentView(ScrollView(this).apply { addView(root) })
-        setRemoteEnabled(false)
+        return ScrollView(this).apply { addView(col) }
+    }
+
+    // --- tab 2: remote ---
+
+    private fun remotePanel(): View {
+        val col = column()
+        col.addView(row(remoteBtn("Power", KEY_POWER), remoteBtn("Home", KEY_HOME)))
+        col.addView(row(remoteBtn("Vol \u2212", KEY_VOL_DOWN), remoteBtn("Mute", KEY_MUTE), remoteBtn("Vol +", KEY_VOL_UP)))
+        col.addView(centered(remoteBtn("\u25B2", KEY_UP)))
+        col.addView(row(remoteBtn("\u25C0", KEY_LEFT), remoteBtn("OK", KEY_OK), remoteBtn("\u25B6", KEY_RIGHT)))
+        col.addView(centered(remoteBtn("\u25BC", KEY_DOWN)))
+        col.addView(row(remoteBtn("\u2630 Menu", KEY_MENU), remoteBtn("Source", KEY_SOURCE), remoteBtn("\u21A9 Back", KEY_BACK)))
+        col.addView(row(remoteBtn("F +", KEY_F_PLUS), remoteBtn("F \u2212", KEY_F_MINUS)))
+        return ScrollView(this).apply { addView(col) }
+    }
+
+    // --- tab 3: screen (placeholder) ---
+
+    private fun screenPanel(): View {
+        val col = column()
+        col.addView(TextView(this).apply {
+            text = "Screen mirroring \u2014 coming in Phase 3.\n\n" +
+                "This tab will show the TV screen live and let you tap and type directly on it."
+            setPadding(0, dp(24), 0, 0)
+        })
+        return ScrollView(this).apply { addView(col) }
     }
 
     // --- connection ---
@@ -95,20 +171,21 @@ class MainActivity : AppCompatActivity() {
             }
             return
         }
-        val ip = ipField.text.toString().trim()
+        ui.launch { connectTo(ipField.text.toString().trim()) }
+    }
+
+    private suspend fun connectTo(ip: String) {
         status.text = "Connecting to $ip\u2026"
         connectBtn.isEnabled = false
-        ui.launch {
-            try {
-                tv.connect(ip)
-                status.text = "Connected to $ip"
-                connectBtn.text = "Disconnect"
-                setRemoteEnabled(true)
-            } catch (e: Throwable) {
-                onDisconnected("Connect failed: ${e.message}")
-            } finally {
-                connectBtn.isEnabled = true
-            }
+        try {
+            tv.connect(ip, keyPair)
+            status.text = "Connected to $ip"
+            connectBtn.text = "Disconnect"
+            setRemoteEnabled(true)
+        } catch (e: Throwable) {
+            onDisconnected("Connect failed: ${e.message}")
+        } finally {
+            connectBtn.isEnabled = true
         }
     }
 
@@ -116,6 +193,43 @@ class MainActivity : AppCompatActivity() {
         status.text = message
         connectBtn.text = "Connect"
         setRemoteEnabled(false)
+    }
+
+    // --- discovery ---
+
+    private fun doSearch(autoConnect: Boolean) {
+        // Non-blocking: leave Connect usable so a manual IP always works during a search.
+        status.text = "Searching Wi-Fi\u2026"
+        ui.launch {
+            try {
+                val devices = Discovery.find(keyPair)
+                when {
+                    devices.isEmpty() -> status.text = "No adb device found on your Wi-Fi"
+                    devices.size == 1 -> {
+                        val d = devices[0]
+                        ipField.setText(d.ip)
+                        status.text = "Found ${d.name} at ${d.ip}"
+                        if (autoConnect) connectTo(d.ip)
+                    }
+                    else -> pickDevice(devices, autoConnect)
+                }
+            } catch (e: Throwable) {
+                status.text = "Search error: ${e.message}"
+            }
+        }
+    }
+
+    private fun pickDevice(devices: List<Discovery.Device>, autoConnect: Boolean) {
+        val labels = devices.map { "${it.name}  (${it.ip})" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Select TV")
+            .setItems(labels) { _, which ->
+                val d = devices[which]
+                ipField.setText(d.ip)
+                status.text = "Selected ${d.name}"
+                if (autoConnect) ui.launch { connectTo(d.ip) }
+            }
+            .show()
     }
 
     // --- remote ---
@@ -179,7 +293,23 @@ class MainActivity : AppCompatActivity() {
         return sb.toString()
     }
 
+    // --- adb keys ---
+
+    private fun adbKeys(): AdbKeyPair {
+        val priv = File(filesDir, "adbkey")
+        val pub = File(filesDir, "adbkey.pub")
+        if (!priv.exists() || !pub.exists()) {
+            AdbKeyPair.generate(priv, pub)
+        }
+        return AdbKeyPair.read(priv, pub)
+    }
+
     // --- view helpers ---
+
+    private fun column(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(16), dp(16), dp(16), dp(16))
+    }
 
     private fun remoteBtn(label: String, code: Int): Button {
         val b = Button(this).apply {
@@ -222,12 +352,10 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         ui.cancel()
-        // best-effort close on a throwaway scope
         CoroutineScope(Dispatchers.IO).launch { tv.disconnect() }
     }
 
     companion object {
-        // Android keycodes for the physical remote's buttons.
         private const val KEY_POWER = 26
         private const val KEY_HOME = 3
         private const val KEY_VOL_DOWN = 25
@@ -240,8 +368,8 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_OK = 23
         private const val KEY_MENU = 82
         private const val KEY_BACK = 4
-        private const val KEY_SOURCE = 178   // KEYCODE_TV_INPUT (to verify on device)
-        private const val KEY_F_PLUS = 168   // KEYCODE_ZOOM_IN  (focus +, to verify)
+        private const val KEY_SOURCE = 178   // KEYCODE_TV_INPUT (to verify)
+        private const val KEY_F_PLUS = 168   // KEYCODE_ZOOM_IN (focus +, to verify)
         private const val KEY_F_MINUS = 169  // KEYCODE_ZOOM_OUT (focus -, to verify)
     }
 }

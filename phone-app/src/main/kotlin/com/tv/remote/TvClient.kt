@@ -1,5 +1,6 @@
 package com.tv.remote
 
+import dadb.AdbKeyPair
 import dadb.Dadb
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -19,10 +20,10 @@ class TvClient {
 
     val isConnected: Boolean get() = dadb != null
 
-    suspend fun connect(host: String, port: Int = 5555) = withContext(Dispatchers.IO) {
+    suspend fun connect(host: String, keyPair: AdbKeyPair, port: Int = 5555) = withContext(Dispatchers.IO) {
         disconnect()
-        val d = Dadb.create(host, port)      // throws if adbd is unreachable
-        d.shell("true")                      // sanity check the transport
+        val d = Dadb.create(host, port, keyPair)   // throws if adbd is unreachable
+        d.shell("true")                            // sanity check the transport
         dadb = d
         this@TvClient.host = host
     }
