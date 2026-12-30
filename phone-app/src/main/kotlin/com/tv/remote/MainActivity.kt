@@ -3,6 +3,7 @@ package com.tv.remote
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -27,6 +28,7 @@ class MainActivity : AppCompatActivity() {
     private val keyPair: AdbKeyPair by lazy { adbKeys() }
 
     private lateinit var ipField: EditText
+    private lateinit var portField: EditText
     private lateinit var connectBtn: Button
     private lateinit var status: TextView
     private lateinit var secResult: TextView
@@ -97,6 +99,12 @@ class MainActivity : AppCompatActivity() {
         ipField = EditText(this).apply {
             hint = "TV IP"
             setText("192.168.0.104")
+            layoutParams = LinearLayout.LayoutParams(0, wrap, 3f)
+        }
+        portField = EditText(this).apply {
+            hint = "Port"
+            setText("5555")
+            inputType = InputType.TYPE_CLASS_NUMBER
             layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
         }
         connectBtn = Button(this).apply {
@@ -104,7 +112,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(wrap, wrap)
             setOnClickListener { toggleConnection() }
         }
-        col.addView(row(ipField, connectBtn))
+        col.addView(row(ipField, portField, connectBtn))
 
         col.addView(Button(this).apply {
             text = "Search LAN"
@@ -175,11 +183,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private suspend fun connectTo(ip: String) {
-        status.text = "Connecting to $ip\u2026"
+        val p = port()
+        status.text = "Connecting to $ip:$p\u2026"
         connectBtn.isEnabled = false
         try {
-            tv.connect(ip, keyPair)
-            status.text = "Connected to $ip"
+            tv.connect(ip, keyPair, p)
+            status.text = "Connected to $ip:$p"
             connectBtn.text = "Disconnect"
             setRemoteEnabled(true)
         } catch (e: Throwable) {
@@ -202,7 +211,7 @@ class MainActivity : AppCompatActivity() {
         status.text = "Searching Wi-Fi\u2026"
         ui.launch {
             try {
-                val devices = Discovery.find(keyPair)
+                val devices = Discovery.find(keyPair, port())
                 when {
                     devices.isEmpty() -> status.text = "No adb device found on your Wi-Fi"
                     devices.size == 1 -> {
@@ -346,6 +355,8 @@ class MainActivity : AppCompatActivity() {
         textSize = 16f
         setTypeface(typeface, Typeface.BOLD)
     }
+
+    private fun port(): Int = portField.text.toString().trim().toIntOrNull() ?: 5555
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
