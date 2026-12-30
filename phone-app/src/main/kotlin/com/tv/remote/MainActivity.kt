@@ -61,6 +61,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var mirrorStatus: TextView
     @Volatile
     private var wantMirror = false
+    private var quality = Quality.MED
+    private val qualityButtons = mutableListOf<Button>()
+
+    private enum class Quality(val label: String, val w: Int, val h: Int, val bitRate: Int) {
+        LOW("Low", 640, 360, 1_500_000),
+        MED("Medium", 960, 540, 4_000_000),
+        HIGH("High", 1280, 720, 8_000_000),
+    }
 
     private val tabButtons = mutableListOf<Button>()
     private val tabViews = mutableListOf<View>()
@@ -226,6 +234,14 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(8), 0, dp(8))
         }
         col.addView(mirrorStatus)
+        col.addView(
+            row(
+                qualityBtn(Quality.LOW),
+                qualityBtn(Quality.MED),
+                qualityBtn(Quality.HIGH),
+            )
+        )
+        updateQualityButtons()
         surfaceView = SurfaceView(this).apply {
             layoutParams = LinearLayout.LayoutParams(match, 0, 1f)
             holder.addCallback(object : SurfaceHolder.Callback {
@@ -258,7 +274,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun actuallyStartMirror(surface: Surface) {
         mirror?.stop()
-        mirror = ScreenMirror(tv, surface, 1280, 720) { s -> runOnUiThread { mirrorStatus.text = s } }
+        mirror = ScreenMirror(tv, surface, quality.w, quality.h, quality.bitRate) { s ->
+            runOnUiThread { mirrorStatus.text = s }
+        }
         mirror?.start()
     }
 
@@ -267,6 +285,33 @@ class MainActivity : AppCompatActivity() {
         mirror?.stop()
         mirror = null
         mirrorStatus.text = "Screen mirror stopped"
+    }
+
+    private fun qualityBtn(q: Quality): Button {
+        val b = Button(this).apply {
+            text = q.label
+            layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
+            setOnClickListener { setQuality(q) }
+        }
+        qualityButtons.add(b)
+        return b
+    }
+
+    private fun setQuality(q: Quality) {
+        quality = q
+        updateQualityButtons()
+        if (mirror != null) {                       // restart with new quality
+            val surface = surfaceView.holder.surface
+            if (surface != null && surface.isValid) actuallyStartMirror(surface)
+        }
+    }
+
+    private fun updateQualityButtons() {
+        val selected = Quality.values().indexOf(quality)
+        qualityButtons.forEachIndexed { i, b ->
+            b.alpha = if (i == selected) 1f else 0.6f
+            b.setTypeface(null, if (i == selected) Typeface.BOLD else Typeface.NORMAL)
+        }
     }
 
     // --- connection ---

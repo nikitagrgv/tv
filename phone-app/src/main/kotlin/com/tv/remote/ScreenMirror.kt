@@ -17,6 +17,7 @@ class ScreenMirror(
     private val surface: Surface,
     private val width: Int,
     private val height: Int,
+    private val bitRate: Int,
     private val onStatus: (String) -> Unit,
 ) {
     @Volatile
@@ -46,7 +47,7 @@ class ScreenMirror(
 
     private fun runStream() {
         val stream = tv.openExecBlocking(
-            "screenrecord --output-format=h264 --time-limit=180 --size=${width}x$height -"
+            "screenrecord --output-format=h264 --time-limit=180 --size=${width}x$height --bit-rate=$bitRate -"
         )
         val input = stream.source.inputStream()
         val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
