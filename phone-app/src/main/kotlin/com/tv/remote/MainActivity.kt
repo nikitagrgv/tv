@@ -33,6 +33,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var connectBtn: Button
     private lateinit var status: TextView
     private lateinit var secResult: TextView
+    private lateinit var textField: EditText
     private val remoteButtons = mutableListOf<View>()
     private var pairedHost: String? = null
 
@@ -163,6 +164,20 @@ class MainActivity : AppCompatActivity() {
         col.addView(centered(remoteBtn("\u25BC", KEY_DOWN)))
         col.addView(row(remoteBtn("\u2630 Menu", KEY_MENU), vendorBtn("Source", IR_SOURCE), remoteBtn("\u21A9 Back", KEY_BACK)))
         col.addView(row(vendorBtn("F +", IR_FOCUS_PLUS), vendorBtn("F \u2212", IR_FOCUS_MINUS)))
+
+        col.addView(sectionLabel("Text input"))
+        textField = EditText(this).apply {
+            hint = "Type text to send to the TV"
+            layoutParams = LinearLayout.LayoutParams(match, wrap)
+        }
+        col.addView(textField)
+        col.addView(
+            row(
+                textBtn("Send") { sendText() },
+                textBtn("\u23CE Enter") { sendKey(KEY_ENTER) },
+                textBtn("\u232B Back\u2423") { sendKey(KEY_DEL) },
+            )
+        )
         return ScrollView(this).apply { addView(col) }
     }
 
@@ -289,6 +304,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun sendText() {
+        val t = textField.text.toString()
+        if (t.isEmpty()) return
+        ui.launch {
+            try {
+                tv.typeText(t)
+                textField.setText("")
+            } catch (e: Throwable) {
+                onDisconnected("Send failed: ${e.message}")
+            }
+        }
+    }
+
     // --- security ---
 
     private fun doScan() {
@@ -376,6 +404,16 @@ class MainActivity : AppCompatActivity() {
         return b
     }
 
+    private fun textBtn(label: String, onClick: () -> Unit): Button {
+        val b = Button(this).apply {
+            text = label
+            layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
+            setOnClickListener { onClick() }
+        }
+        remoteButtons.add(b)
+        return b
+    }
+
     private fun setRemoteEnabled(enabled: Boolean) {
         remoteButtons.forEach { it.isEnabled = enabled }
     }
@@ -425,6 +463,8 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_OK = 23
         private const val KEY_MENU = 82
         private const val KEY_BACK = 4
+        private const val KEY_ENTER = 66
+        private const val KEY_DEL = 67   // backspace
 
         // Vendor IR keys with no Android keycode: raw Linux input codes replayed via
         // sendevent (captured from the physical remote on the H713 projector).

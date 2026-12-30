@@ -53,6 +53,15 @@ class TvClient {
      * writing the raw Linux key to the IR uinput device via sendevent. The device node
      * (event8 today) is discovered by name so it survives re-enumeration across reboots.
      */
+    /** Type a string into the TV's focused field via `input text`. */
+    suspend fun typeText(text: String) {
+        if (text.isEmpty()) return
+        // `input text` uses %s for a space; single-quote the rest for the shell.
+        val forInput = text.replace(" ", "%s")
+        val shellArg = "'" + forInput.replace("'", "'\\''") + "'"
+        run("input text $shellArg")
+    }
+
     suspend fun vendorKey(linuxCode: Int) {
         run(
             "d=\$(grep -A5 sunxi-ir-uinput /proc/bus/input/devices | grep -o 'event[0-9]*' | head -1); " +
