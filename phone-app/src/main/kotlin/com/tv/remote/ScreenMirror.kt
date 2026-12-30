@@ -3,6 +3,7 @@ package com.tv.remote
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.view.Surface
+import dadb.AdbStream
 import java.io.InputStream
 
 /**
@@ -24,6 +25,9 @@ class ScreenMirror(
     private var running = false
     private var thread: Thread? = null
 
+    @Volatile
+    private var currentStream: AdbStream? = null
+
     fun start() {
         if (running) return
         running = true
@@ -41,6 +45,10 @@ class ScreenMirror(
 
     fun stop() {
         running = false
+        try {
+            currentStream?.close()   // unblock a thread stuck reading the H.264 stream
+        } catch (_: Throwable) {
+        }
         thread?.interrupt()
         thread = null
     }
@@ -49,6 +57,7 @@ class ScreenMirror(
         val stream = tv.openExecBlocking(
             "screenrecord --output-format=h264 --time-limit=180 --size=${width}x$height --bit-rate=$bitRate -"
         )
+        currentStream = stream
         val input = stream.source.inputStream()
         val codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         try {
@@ -61,6 +70,7 @@ class ScreenMirror(
             try { codec.stop() } catch (_: Throwable) {}
             try { codec.release() } catch (_: Throwable) {}
             try { stream.close() } catch (_: Throwable) {}
+            currentStream = null
         }
     }
 
@@ -81,7 +91,7 @@ class ScreenMirror(
             var consumedTo = 0
             for (k in 0 until starts.size - 1) {
                 val nal = pending.copyOfRange(starts[k], starts[k + 1])
-                feed(codec, nal, pts)
+                feed(codec, nal, pts, info)
                 pts += 33_333
                 drain(codec, info)
                 consumedTo = starts[k + 1]
@@ -105,18 +115,19 @@ class ScreenMirror(
         return out
     }
 
-    private fun feed(codec: MediaCodec, nal: ByteArray, pts: Long) {
+    private fun feed(codec: MediaCodec, nal: ByteArray, pts: Long, info: MediaCodec.BufferInfo) {
         var idx = -1
         while (running) {
-            idx = codec.dequeueInputBuffer(10_000)
+            idx = codec.dequeueInputBuffer(2000)
             if (idx >= 0) break
+            drain(codec, info)   // keep output flowing so input buffers free up (avoids deadlock)
         }
         if (idx < 0) return
         val buffer = codec.getInputBuffer(idx) ?: return
         buffer.clear()
         buffer.put(nal)
         // SPS (7) / PPS (8) are codec config; the NAL header byte is just after the start code.
-        val nalType = nal[4].toInt() and 0x1F
+        val nalType = if (nal.size > 4) nal[4].toInt() and 0x1F else 0
         val flags = if (nalType == 7 || nalType == 8) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0
         codec.queueInputBuffer(idx, 0, nal.size, pts, flags)
     }

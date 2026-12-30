@@ -9,14 +9,15 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
+import android.graphics.SurfaceTexture
 import android.view.MotionEvent
 import android.view.Surface
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.TextureView
 import android.view.View
 import kotlin.math.hypot
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -61,16 +62,22 @@ class MainActivity : AppCompatActivity() {
 
     // screen mirror state
     private var mirror: ScreenMirror? = null
-    private lateinit var surfaceView: SurfaceView
+    private lateinit var textureView: TextureView
+    private var mirrorSurface: Surface? = null
     private lateinit var mirrorStatus: TextView
+    private lateinit var screenTextField: EditText
+    private lateinit var mirrorToggleBtn: Button
+    private lateinit var mirrorOverlay: TextView
     @Volatile
     private var wantMirror = false
     private var quality = Quality.MED
     private val qualityButtons = mutableListOf<Button>()
 
-    // tap de-warp: maps a tap in the (keystone-warped) mirror to logical TV coords
-    private var tapMatrix: Matrix? = null
-    private val calibCorners = FloatArray(8)     // 4 normalized src corners when calibrating
+    // keystone de-warp: 4 normalized corners of the TV picture within the mirror view.
+    // When calibrated, the picture is transformed to fill the view (so taps are linear);
+    // during calibration the raw (warped) picture is shown so the corners can be tapped.
+    private var calibrated = false
+    private val calibCorners = FloatArray(8)
     private var calibrating = false
     private var calibIndex = 0
     private val cornerNames = arrayOf("top-left", "top-right", "bottom-right", "bottom-left")
@@ -237,49 +244,86 @@ class MainActivity : AppCompatActivity() {
 
     private fun screenPanel(): View {
         val col = column()
+        // mirror on/off toggle (kept on the tab for quick switching) + settings
+        mirrorToggleBtn = Button(this).apply {
+            text = "Start mirror"
+            layoutParams = LinearLayout.LayoutParams(0, wrap, 2f)
+            setOnClickListener { toggleMirror() }
+        }
+        col.addView(row(mirrorToggleBtn, plainBtn("\u2699 Settings") { showMirrorSettings() }))
+        // quick controls you need while watching the mirror
         col.addView(
             row(
-                textBtn("Start mirror") { startMirror() },
-                textBtn("Stop") { stopMirror() },
+                vendorBtn("\u2190 Back", IR_BACK),
+                vendorBtn("\u2302 Home", IR_HOME),
+                vendorBtn("OK", IR_OK),
+            )
+        )
+        screenTextField = EditText(this).apply {
+            hint = "Type to the TV"
+            layoutParams = LinearLayout.LayoutParams(0, wrap, 2f)
+        }
+        col.addView(
+            row(
+                screenTextField,
+                plainBtn("Send") { screenSend() },
+                textBtn("\u23CE") { sendVendor(IR_ENTER) },
             )
         )
         mirrorStatus = TextView(this).apply {
             text = "Screen mirror idle"
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(0, dp(4), 0, dp(4))
         }
         col.addView(mirrorStatus)
-        col.addView(
-            row(
-                qualityBtn(Quality.LOW),
-                qualityBtn(Quality.MED),
-                qualityBtn(Quality.HIGH),
-            )
-        )
-        updateQualityButtons()
-        col.addView(
-            row(
-                textBtn("Calibrate taps") { startCalibration() },
-                textBtn("Reset calib") { resetCalibration() },
-            )
-        )
-        surfaceView = SurfaceView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(match, 0, 1f)
+        textureView = TextureView(this).apply {
             setOnTouchListener { _, e -> handleTouch(e); true }
-            holder.addCallback(object : SurfaceHolder.Callback {
-                override fun surfaceCreated(h: SurfaceHolder) {
-                    if (wantMirror) actuallyStartMirror(h.surface)
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                    mirrorSurface = Surface(st)
+                    applyDisplayTransform()
+                    if (wantMirror) mirrorSurface?.let { actuallyStartMirror(it) }
                 }
 
-                override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, ht: Int) {}
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                    applyDisplayTransform()
+                }
 
-                override fun surfaceDestroyed(h: SurfaceHolder) {
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                     mirror?.stop()
                     mirror = null
+                    mirrorSurface?.release()
+                    mirrorSurface = null
+                    return true
                 }
-            })
+
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
         }
-        col.addView(surfaceView)
+        mirrorOverlay = TextView(this).apply {
+            text = "Mirror off"
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.BLACK)
+            setTextColor(Color.parseColor("#777777"))
+            textSize = 16f
+        }
+        val fill = FrameLayout.LayoutParams.MATCH_PARENT
+        val frame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(match, 0, 1f)
+            addView(textureView, FrameLayout.LayoutParams(fill, fill))
+            addView(mirrorOverlay, FrameLayout.LayoutParams(fill, fill))
+        }
+        col.addView(frame)
         return col
+    }
+
+    private fun toggleMirror() {
+        if (wantMirror) stopMirror() else startMirror()
+    }
+
+    private fun updateMirrorToggle() {
+        if (::mirrorToggleBtn.isInitialized) {
+            mirrorToggleBtn.text = if (wantMirror) "Stop mirror" else "Start mirror"
+        }
     }
 
     private fun startMirror() {
@@ -288,7 +332,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         wantMirror = true
-        val surface = surfaceView.holder.surface
+        updateMirrorToggle()
+        val surface = mirrorSurface
         if (surface != null && surface.isValid) actuallyStartMirror(surface)
         else mirrorStatus.text = "Preparing\u2026"
     }
@@ -296,16 +341,72 @@ class MainActivity : AppCompatActivity() {
     private fun actuallyStartMirror(surface: Surface) {
         mirror?.stop()
         mirror = ScreenMirror(tv, surface, quality.w, quality.h, quality.bitRate) { s ->
-            runOnUiThread { mirrorStatus.text = s }
+            runOnUiThread {
+                mirrorStatus.text = s
+                if (s == "Mirroring") mirrorOverlay.visibility = View.GONE
+            }
         }
         mirror?.start()
     }
 
     private fun stopMirror() {
         wantMirror = false
+        updateMirrorToggle()
         mirror?.stop()
         mirror = null
+        mirrorOverlay.text = "Mirror off"
+        mirrorOverlay.visibility = View.VISIBLE
         mirrorStatus.text = "Screen mirror stopped"
+    }
+
+    private fun screenSend() {
+        if (!tv.isConnected) {
+            mirrorStatus.text = "Connect first."
+            return
+        }
+        val t = screenTextField.text.toString()
+        if (t.isEmpty()) return
+        ui.launch {
+            try {
+                tv.typeText(t)
+                screenTextField.setText("")
+            } catch (e: Throwable) {
+                mirrorStatus.text = "Send failed: ${e.message}"
+            }
+        }
+    }
+
+    private fun plainBtn(label: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
+            setOnClickListener { onClick() }
+        }
+
+    /** Mirror controls moved off the main Screen tab into a dialog. */
+    private fun showMirrorSettings() {
+        val v = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Screen settings")
+            .setView(v)
+            .setPositiveButton("Done", null)
+            .create()
+
+        v.addView(sectionLabel("Quality"))
+        qualityButtons.clear()
+        v.addView(row(qualityBtn(Quality.LOW), qualityBtn(Quality.MED), qualityBtn(Quality.HIGH)))
+        updateQualityButtons()
+        v.addView(sectionLabel("Tap calibration \u2014 tap the 4 picture corners"))
+        v.addView(
+            row(
+                plainBtn("Calibrate") { dialog.dismiss(); startCalibration() },
+                plainBtn("Reset") { resetCalibration() },
+            )
+        )
+        dialog.show()
     }
 
     private fun qualityBtn(q: Quality): Button {
@@ -322,7 +423,7 @@ class MainActivity : AppCompatActivity() {
         quality = q
         updateQualityButtons()
         if (mirror != null) {                       // restart with new quality
-            val surface = surfaceView.holder.surface
+            val surface = mirrorSurface
             if (surface != null && surface.isValid) actuallyStartMirror(surface)
         }
     }
@@ -338,8 +439,8 @@ class MainActivity : AppCompatActivity() {
     // --- screen taps (with keystone de-warp) ---
 
     private fun handleTouch(e: MotionEvent) {
-        val w = surfaceView.width.toFloat()
-        val h = surfaceView.height.toFloat()
+        val w = textureView.width.toFloat()
+        val h = textureView.height.toFloat()
         if (w <= 0f || h <= 0f) return
         val u = (e.x / w).coerceIn(0f, 1f)
         val v = (e.y / h).coerceIn(0f, 1f)
@@ -369,21 +470,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Map a normalized mirror point (0..1) to logical TV pixels. */
-    private fun toLogical(u: Float, v: Float): Pair<Int, Int> {
-        val m = tapMatrix
-        return if (m != null) {
-            val pt = floatArrayOf(u, v)
-            m.mapPoints(pt)
-            pt[0].toInt().coerceIn(0, MIRROR_W - 1) to pt[1].toInt().coerceIn(0, MIRROR_H - 1)
-        } else {
-            (u * MIRROR_W).toInt().coerceIn(0, MIRROR_W - 1) to (v * MIRROR_H).toInt().coerceIn(0, MIRROR_H - 1)
-        }
-    }
+    /** Taps are linear: when calibrated, the picture is de-warped to fill the view, so
+     *  the view already matches the logical TV screen; uncalibrated it's close near center. */
+    private fun toLogical(u: Float, v: Float): Pair<Int, Int> =
+        (u * MIRROR_W).toInt().coerceIn(0, MIRROR_W - 1) to (v * MIRROR_H).toInt().coerceIn(0, MIRROR_H - 1)
 
     private fun startCalibration() {
+        if (!wantMirror) {
+            mirrorStatus.text = "Start the mirror first, then Calibrate."
+            return
+        }
         calibrating = true
         calibIndex = 0
+        applyDisplayTransform()   // show the raw (warped) picture so corners can be tapped
         mirrorStatus.text = "Calibrate: tap the ${cornerNames[0]} corner of the TV picture"
     }
 
@@ -393,30 +492,40 @@ class MainActivity : AppCompatActivity() {
         calibIndex++
         if (calibIndex >= 4) {
             calibrating = false
-            buildTapMatrix()
+            calibrated = true
             saveCalibration()
-            mirrorStatus.text = "Calibrated \u2014 taps mapped"
+            applyDisplayTransform()   // de-warp: the picture now fills the view
+            mirrorStatus.text = "Calibrated \u2014 picture straightened"
         } else {
             mirrorStatus.text = "Calibrate: tap the ${cornerNames[calibIndex]} corner"
         }
     }
 
     private fun resetCalibration() {
-        tapMatrix = null
+        calibrated = false
         calibrating = false
         prefs().edit().remove(CALIB_KEY).apply()
-        mirrorStatus.text = "Calibration reset (plain/linear taps)"
+        applyDisplayTransform()   // back to the raw picture
+        mirrorStatus.text = "Calibration reset (raw picture)"
     }
 
-    private fun buildTapMatrix() {
-        val dst = floatArrayOf(
-            0f, 0f,
-            MIRROR_W.toFloat(), 0f,
-            MIRROR_W.toFloat(), MIRROR_H.toFloat(),
-            0f, MIRROR_H.toFloat(),
-        )
+    /** De-warp the TextureView by mapping the calibrated picture corners to the full view. */
+    private fun applyDisplayTransform() {
+        if (!::textureView.isInitialized) return
+        val w = textureView.width.toFloat()
+        val h = textureView.height.toFloat()
+        if (w <= 0f || h <= 0f) return
         val m = Matrix()
-        tapMatrix = if (m.setPolyToPoly(calibCorners, 0, dst, 0, 4)) m else null
+        if (calibrated && !calibrating) {
+            val src = FloatArray(8)
+            for (i in 0 until 4) {
+                src[i * 2] = calibCorners[i * 2] * w
+                src[i * 2 + 1] = calibCorners[i * 2 + 1] * h
+            }
+            val dst = floatArrayOf(0f, 0f, w, 0f, w, h, 0f, h)
+            m.setPolyToPoly(src, 0, dst, 0, 4)
+        }
+        textureView.setTransform(m)
     }
 
     private fun saveCalibration() {
@@ -427,7 +536,7 @@ class MainActivity : AppCompatActivity() {
         val parts = prefs().getString(CALIB_KEY, null)?.split(",")?.mapNotNull { it.toFloatOrNull() } ?: return
         if (parts.size == 8) {
             for (i in 0 until 8) calibCorners[i] = parts[i]
-            buildTapMatrix()
+            calibrated = true
         }
     }
 
@@ -706,6 +815,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         mirror?.stop()
+        mirrorSurface?.release()
         ui.cancel()
         CoroutineScope(Dispatchers.IO).launch { tv.disconnect() }
     }
