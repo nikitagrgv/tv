@@ -47,4 +47,18 @@ class TvClient {
     suspend fun key(code: Int) {
         run("input keyevent $code")
     }
+
+    /**
+     * Replay a vendor IR key (focus +/-, source) that Android has no keycode for, by
+     * writing the raw Linux key to the IR uinput device via sendevent. The device node
+     * (event8 today) is discovered by name so it survives re-enumeration across reboots.
+     */
+    suspend fun vendorKey(linuxCode: Int) {
+        run(
+            "d=\$(grep -A5 sunxi-ir-uinput /proc/bus/input/devices | grep -o 'event[0-9]*' | head -1); " +
+                "[ -n \"\$d\" ] && { " +
+                "sendevent /dev/input/\$d 1 $linuxCode 1; sendevent /dev/input/\$d 0 0 0; " +
+                "sendevent /dev/input/\$d 1 $linuxCode 0; sendevent /dev/input/\$d 0 0 0; }"
+        )
+    }
 }

@@ -161,8 +161,8 @@ class MainActivity : AppCompatActivity() {
         col.addView(centered(remoteBtn("\u25B2", KEY_UP)))
         col.addView(row(remoteBtn("\u25C0", KEY_LEFT), remoteBtn("OK", KEY_OK), remoteBtn("\u25B6", KEY_RIGHT)))
         col.addView(centered(remoteBtn("\u25BC", KEY_DOWN)))
-        col.addView(row(remoteBtn("\u2630 Menu", KEY_MENU), remoteBtn("Source", KEY_SOURCE), remoteBtn("\u21A9 Back", KEY_BACK)))
-        col.addView(row(remoteBtn("F +", KEY_F_PLUS), remoteBtn("F \u2212", KEY_F_MINUS)))
+        col.addView(row(remoteBtn("\u2630 Menu", KEY_MENU), vendorBtn("Source", IR_SOURCE), remoteBtn("\u21A9 Back", KEY_BACK)))
+        col.addView(row(vendorBtn("F +", IR_FOCUS_PLUS), vendorBtn("F \u2212", IR_FOCUS_MINUS)))
         return ScrollView(this).apply { addView(col) }
     }
 
@@ -279,6 +279,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun sendVendor(code: Int) {
+        ui.launch {
+            try {
+                tv.vendorKey(code)
+            } catch (e: Throwable) {
+                onDisconnected("Send failed: ${e.message}")
+            }
+        }
+    }
+
     // --- security ---
 
     private fun doScan() {
@@ -356,6 +366,16 @@ class MainActivity : AppCompatActivity() {
         return b
     }
 
+    private fun vendorBtn(label: String, linuxCode: Int): Button {
+        val b = Button(this).apply {
+            text = label
+            layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
+            setOnClickListener { sendVendor(linuxCode) }
+        }
+        remoteButtons.add(b)
+        return b
+    }
+
     private fun setRemoteEnabled(enabled: Boolean) {
         remoteButtons.forEach { it.isEnabled = enabled }
     }
@@ -405,8 +425,11 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_OK = 23
         private const val KEY_MENU = 82
         private const val KEY_BACK = 4
-        private const val KEY_SOURCE = 178   // KEYCODE_TV_INPUT (to verify)
-        private const val KEY_F_PLUS = 168   // KEYCODE_ZOOM_IN (focus +, to verify)
-        private const val KEY_F_MINUS = 169  // KEYCODE_ZOOM_OUT (focus -, to verify)
+
+        // Vendor IR keys with no Android keycode: raw Linux input codes replayed via
+        // sendevent (captured from the physical remote on the H713 projector).
+        private const val IR_FOCUS_PLUS = 134   // KEY_OPEN
+        private const val IR_FOCUS_MINUS = 135  // KEY_PASTE
+        private const val IR_SOURCE = 178       // KEY_SCROLLDOWN -> opens Source menu
     }
 }
