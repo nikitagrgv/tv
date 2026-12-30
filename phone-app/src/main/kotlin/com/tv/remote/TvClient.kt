@@ -48,11 +48,6 @@ class TvClient {
         run("input keyevent $code")
     }
 
-    /**
-     * Replay a vendor IR key (focus +/-, source) that Android has no keycode for, by
-     * writing the raw Linux key to the IR uinput device via sendevent. The device node
-     * (event8 today) is discovered by name so it survives re-enumeration across reboots.
-     */
     /** Type a string into the TV's focused field via `input text`. */
     suspend fun typeText(text: String) {
         if (text.isEmpty()) return
@@ -62,12 +57,20 @@ class TvClient {
         run("input text $shellArg")
     }
 
-    suspend fun vendorKey(linuxCode: Int) {
+    /**
+     * Send a key by its raw Linux code via sendevent on the IR uinput device, `times`
+     * times in one shell round-trip. Fast path: `input keyevent` starts a JVM per press
+     * (~1.5 s on this projector); sendevent is a tiny binary (~ms). The device node
+     * (event8 today) is discovered by name so it survives reboots.
+     */
+    suspend fun vendorKey(linuxCode: Int, times: Int = 1) {
+        if (times <= 0) return
+        val press =
+            "sendevent /dev/input/\$d 1 $linuxCode 1; sendevent /dev/input/\$d 0 0 0; " +
+                "sendevent /dev/input/\$d 1 $linuxCode 0; sendevent /dev/input/\$d 0 0 0; "
         run(
             "d=\$(grep -A5 sunxi-ir-uinput /proc/bus/input/devices | grep -o 'event[0-9]*' | head -1); " +
-                "[ -n \"\$d\" ] && { " +
-                "sendevent /dev/input/\$d 1 $linuxCode 1; sendevent /dev/input/\$d 0 0 0; " +
-                "sendevent /dev/input/\$d 1 $linuxCode 0; sendevent /dev/input/\$d 0 0 0; }"
+                "[ -n \"\$d\" ] && { " + press.repeat(times) + "}"
         )
     }
 }

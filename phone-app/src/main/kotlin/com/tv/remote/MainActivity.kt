@@ -3,7 +3,9 @@ package com.tv.remote
 import android.graphics.Color
 import android.graphics.Typeface
 import android.os.Bundle
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -14,11 +16,16 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import dadb.AdbKeyPair
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 class MainActivity : AppCompatActivity() {
@@ -31,11 +38,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var portField: EditText
     private lateinit var codeField: EditText
     private lateinit var connectBtn: Button
+    private lateinit var searchBtn: Button
+    private var searchJob: Job? = null
     private lateinit var status: TextView
     private lateinit var secResult: TextView
     private lateinit var textField: EditText
     private val remoteButtons = mutableListOf<View>()
     private var pairedHost: String? = null
+
+    // live text mirror state
+    @Volatile
+    private var suppressWatcher = false
+    private var sentText = ""
+    private val textMutex = Mutex()
 
     private val tabButtons = mutableListOf<Button>()
     private val tabViews = mutableListOf<View>()
@@ -124,11 +139,12 @@ class MainActivity : AppCompatActivity() {
         }
         col.addView(codeField)
 
-        col.addView(Button(this).apply {
+        searchBtn = Button(this).apply {
             text = "Search LAN"
             layoutParams = LinearLayout.LayoutParams(match, wrap)
-            setOnClickListener { doSearch(autoConnect = true) }
-        })
+            setOnClickListener { onSearchClicked() }
+        }
+        col.addView(searchBtn)
 
         status = TextView(this).apply {
             text = "Disconnected"
@@ -157,25 +173,29 @@ class MainActivity : AppCompatActivity() {
 
     private fun remotePanel(): View {
         val col = column()
-        col.addView(row(remoteBtn("Power", KEY_POWER), remoteBtn("Home", KEY_HOME)))
-        col.addView(row(remoteBtn("Vol \u2212", KEY_VOL_DOWN), remoteBtn("Mute", KEY_MUTE), remoteBtn("Vol +", KEY_VOL_UP)))
-        col.addView(centered(remoteBtn("\u25B2", KEY_UP)))
-        col.addView(row(remoteBtn("\u25C0", KEY_LEFT), remoteBtn("OK", KEY_OK), remoteBtn("\u25B6", KEY_RIGHT)))
-        col.addView(centered(remoteBtn("\u25BC", KEY_DOWN)))
-        col.addView(row(remoteBtn("\u2630 Menu", KEY_MENU), vendorBtn("Source", IR_SOURCE), remoteBtn("\u21A9 Back", KEY_BACK)))
+        col.addView(row(vendorBtn("Power", IR_POWER), vendorBtn("Home", IR_HOME)))
+        col.addView(row(vendorBtn("Vol \u2212", IR_VOL_DOWN), vendorBtn("Mute", IR_MUTE), vendorBtn("Vol +", IR_VOL_UP)))
+        col.addView(centered(vendorBtn("\u25B2", IR_UP)))
+        col.addView(row(vendorBtn("\u25C0", IR_LEFT), vendorBtn("OK", IR_OK), vendorBtn("\u25B6", IR_RIGHT)))
+        col.addView(centered(vendorBtn("\u25BC", IR_DOWN)))
+        col.addView(row(vendorBtn("\u2630 Menu", IR_MENU), vendorBtn("Source", IR_SOURCE), vendorBtn("\u21A9 Back", IR_BACK)))
         col.addView(row(vendorBtn("F +", IR_FOCUS_PLUS), vendorBtn("F \u2212", IR_FOCUS_MINUS)))
 
-        col.addView(sectionLabel("Text input"))
+        col.addView(sectionLabel("Text input (live \u2014 mirrors as you type)"))
         textField = EditText(this).apply {
-            hint = "Type text to send to the TV"
+            hint = "Type here; it goes to the TV as you type"
             layoutParams = LinearLayout.LayoutParams(match, wrap)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) = onTextTyped(s?.toString() ?: "")
+            })
         }
         col.addView(textField)
         col.addView(
             row(
-                textBtn("Send") { sendText() },
-                textBtn("\u23CE Enter") { sendKey(KEY_ENTER) },
-                textBtn("\u232B Back\u2423") { sendKey(KEY_DEL) },
+                textBtn("\u23CE Enter") { onEnter() },
+                textBtn("Clear") { textField.setText("") },
             )
         )
         return ScrollView(this).apply { addView(col) }
@@ -232,6 +252,7 @@ class MainActivity : AppCompatActivity() {
             status.text = "Connected to $ip:$p"
             connectBtn.text = "Disconnect"
             setRemoteEnabled(true)
+            resetTextBuffer()
         } catch (e: Throwable) {
             onDisconnected("Connect failed: ${e.message}")
         } finally {
@@ -247,10 +268,15 @@ class MainActivity : AppCompatActivity() {
 
     // --- discovery ---
 
+    private fun onSearchClicked() {
+        if (searchJob?.isActive == true) searchJob?.cancel() else doSearch(autoConnect = true)
+    }
+
     private fun doSearch(autoConnect: Boolean) {
         // Non-blocking: leave Connect usable so a manual IP always works during a search.
         status.text = "Searching Wi-Fi\u2026"
-        ui.launch {
+        searchBtn.text = "Stop search"
+        searchJob = ui.launch {
             try {
                 val devices = Discovery.find(keyPair, port())
                 when {
@@ -263,14 +289,19 @@ class MainActivity : AppCompatActivity() {
                     }
                     else -> pickDevice(devices, autoConnect)
                 }
+            } catch (e: CancellationException) {
+                status.text = "Search stopped"
             } catch (e: Throwable) {
                 status.text = "Search error: ${e.message}"
+            } finally {
+                searchBtn.text = "Search LAN"
             }
         }
     }
 
     private fun pickDevice(devices: List<Discovery.Device>, autoConnect: Boolean) {
         val labels = devices.map { "${it.name}  (${it.ip})" }.toTypedArray()
+        status.text = "Found ${devices.size} devices"
         AlertDialog.Builder(this)
             .setTitle("Select TV")
             .setItems(labels) { _, which ->
@@ -279,20 +310,13 @@ class MainActivity : AppCompatActivity() {
                 status.text = "Selected ${d.name}"
                 if (autoConnect) ui.launch { connectTo(d.ip) }
             }
+            .setOnCancelListener {
+                status.text = "Found ${devices.size} devices \u2014 pick one or enter the IP"
+            }
             .show()
     }
 
     // --- remote ---
-
-    private fun sendKey(code: Int) {
-        ui.launch {
-            try {
-                tv.key(code)
-            } catch (e: Throwable) {
-                onDisconnected("Send failed: ${e.message}")
-            }
-        }
-    }
 
     private fun sendVendor(code: Int) {
         ui.launch {
@@ -304,17 +328,41 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun sendText() {
-        val t = textField.text.toString()
-        if (t.isEmpty()) return
+    /** Each keystroke: small coalesce window, then mirror the latest text diff. */
+    private fun onTextTyped(current: String) {
+        if (suppressWatcher) return
         ui.launch {
-            try {
-                tv.typeText(t)
-                textField.setText("")
-            } catch (e: Throwable) {
-                onDisconnected("Send failed: ${e.message}")
-            }
+            delay(90)
+            // Serialize sends; always diff against the current field text so bursts coalesce.
+            textMutex.withLock { syncText(textField.text.toString()) }
         }
+    }
+
+    /** Send only what changed since the last sync: backspaces then new chars. */
+    private suspend fun syncText(current: String) {
+        if (!tv.isConnected) return
+        val prefix = current.commonPrefixWith(sentText).length
+        val deletes = sentText.length - prefix
+        val inserts = current.substring(prefix)
+        try {
+            if (deletes > 0) tv.vendorKey(IR_DEL, deletes)
+            if (inserts.isNotEmpty()) tv.typeText(inserts)
+            sentText = current
+        } catch (e: Throwable) {
+            onDisconnected("Send failed: ${e.message}")
+        }
+    }
+
+    private fun onEnter() {
+        sendVendor(IR_ENTER)
+        resetTextBuffer()   // the TV field usually changes after Enter
+    }
+
+    private fun resetTextBuffer() {
+        suppressWatcher = true
+        textField.setText("")
+        suppressWatcher = false
+        sentText = ""
     }
 
     // --- security ---
@@ -384,16 +432,6 @@ class MainActivity : AppCompatActivity() {
         setPadding(dp(16), dp(16), dp(16), dp(16))
     }
 
-    private fun remoteBtn(label: String, code: Int): Button {
-        val b = Button(this).apply {
-            text = label
-            layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
-            setOnClickListener { sendKey(code) }
-        }
-        remoteButtons.add(b)
-        return b
-    }
-
     private fun vendorBtn(label: String, linuxCode: Int): Button {
         val b = Button(this).apply {
             text = label
@@ -451,25 +489,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     companion object {
-        private const val KEY_POWER = 26
-        private const val KEY_HOME = 3
-        private const val KEY_VOL_DOWN = 25
-        private const val KEY_MUTE = 164
-        private const val KEY_VOL_UP = 24
-        private const val KEY_UP = 19
-        private const val KEY_DOWN = 20
-        private const val KEY_LEFT = 21
-        private const val KEY_RIGHT = 22
-        private const val KEY_OK = 23
-        private const val KEY_MENU = 82
-        private const val KEY_BACK = 4
-        private const val KEY_ENTER = 66
-        private const val KEY_DEL = 67   // backspace
-
-        // Vendor IR keys with no Android keycode: raw Linux input codes replayed via
-        // sendevent (captured from the physical remote on the H713 projector).
-        private const val IR_FOCUS_PLUS = 134   // KEY_OPEN
-        private const val IR_FOCUS_MINUS = 135  // KEY_PASTE
-        private const val IR_SOURCE = 178       // KEY_SCROLLDOWN -> opens Source menu
+        // Every button is sent as a raw Linux input code via sendevent, not `input
+        // keyevent` (which starts a JVM per press, ~1.5 s on this projector). These are
+        // the standard Linux key codes the IR uinput device declares; F+/F-/Source were
+        // captured from the physical remote.
+        private const val IR_POWER = 116        // KEY_POWER (standard; rarely used)
+        private const val IR_HOME = 3           // KEY_2 -> Home (vendor-remapped)
+        private const val IR_VOL_DOWN = 114     // KEY_VOLUMEDOWN
+        private const val IR_MUTE = 113         // KEY_MUTE
+        private const val IR_VOL_UP = 115       // KEY_VOLUMEUP
+        private const val IR_UP = 103           // KEY_UP
+        private const val IR_DOWN = 108         // KEY_DOWN
+        private const val IR_LEFT = 105         // KEY_LEFT
+        private const val IR_RIGHT = 106        // KEY_RIGHT
+        // Back/Menu/OK are vendor-remapped (captured from the physical remote).
+        private const val IR_OK = 23            // KEY_I  -> OK/select
+        private const val IR_MENU = 82          // KEY_KP0 -> Menu
+        private const val IR_BACK = 4           // KEY_3  -> Back
+        private const val IR_ENTER = 23         // use OK/select to submit text fields
+        private const val IR_DEL = 14           // KEY_BACKSPACE
+        private const val IR_FOCUS_PLUS = 134   // KEY_OPEN  -> focus +
+        private const val IR_FOCUS_MINUS = 135  // KEY_PASTE -> focus -
+        private const val IR_SOURCE = 178       // KEY_SCROLLDOWN -> source menu
     }
 }
