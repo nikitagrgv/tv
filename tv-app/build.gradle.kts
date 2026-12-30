@@ -11,7 +11,9 @@ android {
     defaultConfig {
         applicationId = "com.tv.companion"
         minSdk = 26
-        targetSdk = 34
+        // Target 30 (the projector's API level): keeps the foreground service simple
+        // (no API-34 foregroundServiceType requirement).
+        targetSdk = 30
         versionCode = 1
         versionName = "0.1"
     }
