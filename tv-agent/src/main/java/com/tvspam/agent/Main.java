@@ -26,6 +26,8 @@ import java.nio.charset.StandardCharsets;
  *   h X Y            mouse hover (the vendor launcher focuses the hovered tile)
  *   d|m|u X Y        touch down / move / up, in logical screen pixels
  *   t TEXT           type text
+ *   c [X Y [h]]      show the pointer's cursor there, or hide it; h also hovers like a mouse
+ *   g [N X,Y,.. TEXT] show calibration points with number N active, or hide them
  *   p                ping, answered with "pong"
  * Prints "ready" once it can inject, and "err ..." when a command fails.
  */
@@ -36,7 +38,13 @@ public final class Main {
 
     private static Object inputManager;
     private static Method inject;
+    private static final int HOVER_INTERVAL_MS = 50;
+
     private static long touchDownTime;
+    private static boolean touching;
+    private static String lastHover = "";
+    private static long lastHoverTime;
+    private static final Overlay overlay = new Overlay(1280, 720);
 
     public static void main(String[] args) throws Exception {
         Class<?> cls = Class.forName("android.hardware.input.InputManager");
@@ -67,9 +75,10 @@ public final class Main {
                 break;
             }
             case 'h':
-                hover(rest);
+                hover(MotionEvent.ACTION_HOVER_MOVE, rest);
                 break;
             case 'd':
+                touching = true;
                 touchDownTime = SystemClock.uptimeMillis();
                 touch(MotionEvent.ACTION_DOWN, rest);
                 break;
@@ -78,6 +87,14 @@ public final class Main {
                 break;
             case 'u':
                 touch(MotionEvent.ACTION_UP, rest);
+                touching = false;
+                break;
+            case 'c':
+                cursor(rest);
+                break;
+            case 'g':
+                if (rest.isEmpty()) targets(null);
+                else targets(rest);
                 break;
             case 't':
                 type(rest);
@@ -90,6 +107,18 @@ public final class Main {
         }
     }
 
+    private static void targets(String line) {
+        if (line == null) {
+            overlay.hideTargets();
+            return;
+        }
+        String[] a = line.split(" ", 3);   // ACTIVE X,Y,X,Y,... TEXT
+        String[] numbers = a[1].split(",");
+        float[] xy = new float[numbers.length];
+        for (int i = 0; i < xy.length; i++) xy[i] = Float.parseFloat(numbers[i]);
+        overlay.showTargets(Integer.parseInt(a[0]), xy, a[2]);
+    }
+
     private static void press(int code, int mode) throws Exception {
         long now = SystemClock.uptimeMillis();
         for (int action : new int[]{KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP}) {
@@ -98,9 +127,26 @@ public final class Main {
         }
     }
 
-    private static void hover(String xy) throws Exception {
-        long now = SystemClock.uptimeMillis();
-        pointer(MotionEvent.ACTION_HOVER_MOVE, now, xy, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE);
+    private static void cursor(String xy) throws Exception {
+        if (xy.isEmpty()) {
+            overlay.hideCursor();
+            if (!lastHover.isEmpty()) hover(MotionEvent.ACTION_HOVER_EXIT, lastHover);
+            lastHover = "";
+            return;
+        }
+        String[] a = xy.split(" ");
+        overlay.moveCursor(Float.parseFloat(a[0]), Float.parseFloat(a[1]));
+        // Let apps highlight what's under the cursor, but don't flood them.
+        boolean highlight = a.length > 2 && a[2].equals("h");
+        if (highlight && !touching && SystemClock.uptimeMillis() - lastHoverTime >= HOVER_INTERVAL_MS) {
+            hover(MotionEvent.ACTION_HOVER_MOVE, a[0] + " " + a[1]);
+        }
+    }
+
+    private static void hover(int action, String xy) throws Exception {
+        lastHover = xy;
+        lastHoverTime = SystemClock.uptimeMillis();
+        pointer(action, lastHoverTime, xy, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE);
     }
 
     private static void touch(int action, String xy) throws Exception {

@@ -37,6 +37,8 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     // Pure-JVM ADB client: lets the phone talk to the TV's adbd directly over Wi-Fi.
     implementation("dev.mobile:dadb:1.2.10")
+
+    testImplementation("junit:junit:4.13.2")
 }
 
 // Ship the tv-agent helper inside the phone app: it is pushed to the TV on connect.

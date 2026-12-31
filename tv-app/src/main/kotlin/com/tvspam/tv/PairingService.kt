@@ -46,18 +46,8 @@ class PairingService : Service() {
         server = PairServer(
             scope = scope,
             port = PORT,
-            expectedCode = { PairingState.code },
             onPaired = { ip -> PairingState.paired(ip); updateNotification() },
             onUnpaired = { PairingState.waiting(); updateNotification() },
-            onBadAttempt = { n ->
-                if (n >= 5) {
-                    server?.resetBadAttempts()
-                    PairingState.tooManyTries()
-                } else {
-                    PairingState.wrongCode(n)
-                }
-                updateNotification()
-            },
         )
         server?.start()
     }
@@ -77,8 +67,8 @@ class PairingService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("${getString(R.string.app_name)} pairing")
-            .setContentText("Code ${PairingState.spacedCode()} \u00B7 ${if (PairingState.pairedIp != null) "paired" else "waiting"}")
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(PairingState.pairedIp?.let { "Connected: $it" } ?: "Waiting for a phone")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true)
             .addAction(0, "Stop", stopPi)

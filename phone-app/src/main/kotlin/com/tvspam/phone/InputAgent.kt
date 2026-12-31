@@ -60,11 +60,13 @@ class InputAgent(dadb: Dadb, jar: ByteArray, private val onLost: () -> Unit) : A
                 ping()
                 continue
             }
-            // If the network lags, skip ahead to the newest finger position.
-            while (command!!.startsWith("m ") && queue.peek()?.startsWith("m ") == true) command = queue.take()
+            // If the network lags, skip ahead to the newest finger or cursor position.
+            while (isMove(command!!) && queue.peek()?.startsWith(command.take(2)) == true) command = queue.take()
             stream.sink.writeUtf8(command + "\n").flush()
         }
     }
+
+    private fun isMove(command: String) = command.startsWith("m ") || command.startsWith("c ")
 
     private fun readLoop() {
         while (!ended.get()) {

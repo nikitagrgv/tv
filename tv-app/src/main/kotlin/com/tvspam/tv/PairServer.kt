@@ -12,38 +12,29 @@ import java.net.ServerSocket
 import java.net.Socket
 
 /**
- * Tiny line-based pairing server the phone talks to before it uses adb.
+ * Lets the TV know which phone is connected. The phone itself works over adb.
  *
- * Protocol (newline-terminated):
- *   PAIR <code>  -> "OK", or "NO" and the connection closes
- *   STATUS       -> "PAIRED <ip>" or "IDLE", and the connection closes
+ * It sends "PAIR" (answered "OK") and counts as connected while the connection stays open: it
+ * must send PING (answered "PONG") at least every [SESSION_TIMEOUT_MS], and sends UNPAIR to
+ * leave. The TV sends "BYE" before dropping a phone on purpose.
  *
- * After "OK" the connection stays open and the phone counts as paired only while it does:
- * it must send PING (answered "PONG") at least every [SESSION_TIMEOUT_MS], and sends UNPAIR
- * to leave. The TV sends "BYE" before dropping a phone on purpose.
+ * There is no code to enter: the projector's adb lets in everyone on the network without
+ * asking (ro.adb.secure=0), so a code here would protect nothing.
  *
  * Callbacks fire on the main thread.
  */
 class PairServer(
     private val scope: CoroutineScope,
     private val port: Int,
-    private val expectedCode: () -> String,
     private val onPaired: (String) -> Unit,
     private val onUnpaired: () -> Unit,
-    private val onBadAttempt: (Int) -> Unit,
 ) {
     @Volatile
     private var serverSocket: ServerSocket? = null
 
-    @Volatile
-    var pairedIp: String? = null
-        private set
-
     /** Connection of the paired phone. */
     @Volatile
     private var session: Socket? = null
-
-    private var badAttempts = 0
 
     fun start() {
         scope.launch(Dispatchers.IO) {
@@ -69,26 +60,8 @@ class PairServer(
                 socket.soTimeout = SESSION_TIMEOUT_MS
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
                 val writer = PrintWriter(socket.getOutputStream(), true)
-                val line = reader.readLine()?.trim() ?: return
-                val ip = socket.inetAddress?.hostAddress ?: "?"
-                when {
-                    line.startsWith("PAIR ") -> {
-                        val code = line.removePrefix("PAIR ").trim()
-                        if (code == expectedCode()) {
-                            badAttempts = 0
-                            runSession(socket, reader, writer, ip)
-                        } else {
-                            badAttempts++
-                            writer.println("NO")
-                            val n = badAttempts
-                            withContext(Dispatchers.Main) { onBadAttempt(n) }
-                        }
-                    }
-                    line == "STATUS" -> {
-                        writer.println(pairedIp?.let { "PAIRED $it" } ?: "IDLE")
-                    }
-                    else -> writer.println("ERR")
-                }
+                if (reader.readLine()?.startsWith("PAIR") != true) return
+                runSession(socket, reader, writer, socket.inetAddress?.hostAddress ?: "?")
             } catch (_: Throwable) {
             }
         }
@@ -98,7 +71,6 @@ class PairServer(
     private suspend fun runSession(socket: Socket, reader: BufferedReader, writer: PrintWriter, ip: String) {
         val previous = session
         session = socket
-        pairedIp = ip
         previous?.close()
         writer.println("OK")
         withContext(Dispatchers.Main) { onPaired(ip) }
@@ -109,7 +81,6 @@ class PairServer(
         }
         if (session === socket) {
             session = null
-            pairedIp = null
             withContext(Dispatchers.Main) { onUnpaired() }
         }
     }
@@ -117,7 +88,6 @@ class PairServer(
     fun dropPairing() {
         val s = session
         session = null
-        pairedIp = null
         scope.launch(Dispatchers.IO) {
             try {
                 s?.getOutputStream()?.write("BYE\n".toByteArray())
@@ -126,10 +96,6 @@ class PairServer(
             }
         }
         scope.launch(Dispatchers.Main) { onUnpaired() }
-    }
-
-    fun resetBadAttempts() {
-        badAttempts = 0
     }
 
     fun stop() {

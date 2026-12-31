@@ -14,13 +14,12 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 
 /**
- * Thin view over PairingState: shows the code / status and a Disconnect button.
+ * Thin view over PairingState: shows the TV's address, status and a Disconnect button.
  * The pairing server itself lives in the foreground service, so it keeps running
  * when this activity is backgrounded.
  */
 class MainActivity : AppCompatActivity() {
 
-    private lateinit var codeView: TextView
     private lateinit var statusView: TextView
     private lateinit var disconnectBtn: Button
     private lateinit var tunnelView: TextView
@@ -38,30 +37,22 @@ class MainActivity : AppCompatActivity() {
         }
 
         root.addView(TextView(this).apply {
-            text = "${getString(R.string.app_name)} \u2014 pairing"
+            text = getString(R.string.app_name)
             setTextColor(Color.WHITE)
             textSize = 26f
             gravity = Gravity.CENTER
         })
         root.addView(TextView(this).apply {
-            text = "Enter this code on your phone:"
+            text = "Open tvspam on your phone and connect to:"
             setTextColor(Color.parseColor("#AAB2BD"))
             textSize = 18f
             gravity = Gravity.CENTER
             setPadding(0, dp(24), 0, dp(8))
         })
-        codeView = TextView(this).apply {
-            setTextColor(Color.parseColor("#4FC3F7"))
-            textSize = 64f
-            gravity = Gravity.CENTER
-            setPadding(0, dp(8), 0, dp(8))
-        }
-        root.addView(codeView)
-
         root.addView(TextView(this).apply {
-            text = "This TV: ${localIps()}  (pairing port ${PairingService.PORT})"
-            setTextColor(Color.parseColor("#AAB2BD"))
-            textSize = 14f
+            text = localIps()
+            setTextColor(Color.parseColor("#4FC3F7"))
+            textSize = 48f
             gravity = Gravity.CENTER
             setPadding(0, dp(8), 0, dp(24))
         })
@@ -93,7 +84,6 @@ class MainActivity : AppCompatActivity() {
         root.addView(tunnelBtn)
 
         setContentView(root)
-
     }
 
     override fun onResume() {
@@ -116,17 +106,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun render() {
-        val s = PairingState
-        codeView.text = s.spacedCode()
-        statusView.text = s.message
-        statusView.setTextColor(
-            when {
-                s.pairedIp != null -> Color.parseColor("#81C784")
-                s.message.startsWith("Wrong") || s.message.startsWith("Too many") -> Color.parseColor("#E57373")
-                else -> Color.parseColor("#FFD54F")
-            }
-        )
-        disconnectBtn.visibility = if (s.pairedIp != null) View.VISIBLE else View.GONE
+        val phone = PairingState.pairedIp
+        statusView.text = if (phone != null) "Connected: $phone" else "Waiting for a phone\u2026"
+        statusView.setTextColor(Color.parseColor(if (phone != null) "#81C784" else "#FFD54F"))
+        disconnectBtn.visibility = if (phone != null) View.VISIBLE else View.GONE
         tunnelView.text = TunnelState.message
         tunnelView.visibility = if (TunnelState.message != null) View.VISIBLE else View.GONE
         tunnelBtn.visibility = tunnelView.visibility

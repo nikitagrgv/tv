@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import kotlin.math.roundToInt
 
 /**
  * Thin wrapper around a dadb connection to the TV's adbd (Wi-Fi, port 5555).
@@ -136,6 +137,32 @@ class TvClient(private val agentJar: () -> ByteArray) {
         agent?.send("u $x $y")
     }
 
+    /** The phone pointer (see [Pointer]) needs the fast input path. */
+    val canPoint: Boolean get() = agent != null
+
+    /** With [highlight] the TV's apps also see it as a mouse and highlight what's under it. */
+    fun moveCursor(x: Double, y: Double, highlight: Boolean) {
+        agent?.send("c ${x.roundToInt()} ${y.roundToInt()}" + if (highlight) " h" else "")
+    }
+
+    fun hideCursor() {
+        agent?.send("c")
+    }
+
+    /** Show calibration points on the TV, with number [active] highlighted. */
+    fun showTargets(active: Int, points: List<PointerMap.Point>, text: String) {
+        agent?.send("g $active ${points.joinToString(",") { "${it.x.roundToInt()},${it.y.roundToInt()}" }} $text")
+    }
+
+    fun hideTargets() {
+        agent?.send("g")
+    }
+
+    /** Like [key], only over the fast path. */
+    fun pressKey(code: Int) {
+        agent?.send("k $code")
+    }
+
     suspend fun tap(x: Int, y: Int) {
         run("input tap $x $y")
     }
@@ -144,8 +171,12 @@ class TvClient(private val agentJar: () -> ByteArray) {
         run("input swipe $x1 $y1 $x2 $y2 150")
     }
 
-    private companion object {
-        const val CONNECT_TIMEOUT_MS = 4000
-        val YOUTUBE = Regex("""^https?://(?:(?:www|m|music)\.)?(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/)|youtu\.be/)([\w-]{11})""")
+    companion object {
+        /** The projector's logical screen, which taps and the cursor use. */
+        const val SCREEN_W = 1280
+        const val SCREEN_H = 720
+
+        private const val CONNECT_TIMEOUT_MS = 4000
+        private val YOUTUBE = Regex("""^https?://(?:(?:www|m|music)\.)?(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/)|youtu\.be/)([\w-]{11})""")
     }
 }

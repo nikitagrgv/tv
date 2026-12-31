@@ -5,8 +5,10 @@ import android.app.ActivityManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
@@ -23,17 +25,23 @@ import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
+import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import kotlin.math.hypot
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import dadb.AdbKeyPair
 import kotlinx.coroutines.CancellationException
@@ -58,7 +66,6 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var ipField: EditText
     private lateinit var portField: EditText
-    private lateinit var codeField: EditText
     private lateinit var connectBtn: Button
     private lateinit var searchBtn: Button
     private var searchJob: Job? = null
@@ -70,10 +77,20 @@ class MainActivity : AppCompatActivity() {
     private val remoteButtons = mutableListOf<View>()
 
     // what we're connected to (kept while reconnecting), and the pairing link to the TV app
-    private class Target(val ip: String, val port: Int, val code: String)
+    private class Target(val ip: String, val port: Int)
     private var target: Target? = null
     private var pairSession: PairSession? = null
     private var reconnectJob: Job? = null
+    private lateinit var pointerBtn: Button
+    private lateinit var centerBtn: Button
+    private lateinit var calibrateBtn: Button
+    private lateinit var pointerStatus: TextView
+    private var pointerWasOn = false
+    private val pointer: Pointer by lazy { Pointer(this, tv) { renderPointer() } }
+    private val ignoreBack = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {}   // only the Stop button ends the pointer
+    }
+
     private val tunnel = TunnelMonitor(this) { renderTunnel() }
     private var pendingLink: String? = null   // shared to us, opens on the TV once connected
     private val linkMutex = Mutex()   // opening and closing links never overlap
@@ -134,6 +151,7 @@ class MainActivity : AppCompatActivity() {
         addTab(tabBar, content, "Connection", connectionPanel())
         addTab(tabBar, content, "Remote", remotePanel())
         addTab(tabBar, content, "Screen", screenPanel())
+        addTab(tabBar, content, "Pointer", pointerPanel())
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -142,6 +160,8 @@ class MainActivity : AppCompatActivity() {
         }
         setContentView(root)
         loadCalibration()
+        onBackPressedDispatcher.addCallback(this, ignoreBack)
+        renderPointer()
         tv.onLost = { runOnUiThread { onLinkLost() } }
 
         selectTab(0)
@@ -229,6 +249,8 @@ class MainActivity : AppCompatActivity() {
         val index = tabButtons.size
         val btn = Button(this).apply {
             text = title
+            isAllCaps = false   // so four of them fit
+            setPadding(0, 0, 0, 0)
             layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
             setOnClickListener { selectTab(index) }
         }
@@ -247,6 +269,7 @@ class MainActivity : AppCompatActivity() {
             it.clearFocus()
             getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0)
         }
+        if (index != tabViews.lastIndex) pointer.stop()
         tabViews.forEachIndexed { i, v -> v.visibility = if (i == index) View.VISIBLE else View.GONE }
         tabButtons.forEachIndexed { i, b ->
             b.setTypeface(null, if (i == index) Typeface.BOLD else Typeface.NORMAL)
@@ -276,14 +299,6 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { toggleConnection() }
         }
         col.addView(row(ipField, portField, connectBtn))
-
-        codeField = EditText(this).apply {
-            hint = "Pairing code shown on TV (if running)"
-            setText(prefs().getString("code", ""))
-            inputType = InputType.TYPE_CLASS_NUMBER
-            layoutParams = LinearLayout.LayoutParams(match, wrap)
-        }
-        col.addView(codeField)
 
         searchBtn = Button(this).apply {
             text = "Search LAN"
@@ -430,6 +445,71 @@ class MainActivity : AppCompatActivity() {
         }
         col.addView(frame)
         return col
+    }
+
+    // --- tab 4: pointer ---
+
+    /** Controls only at the top: the hand that holds the phone touches the lower part. */
+    private fun pointerPanel(): View {
+        val col = column()
+        pointerBtn = plainBtn("Start") { if (pointer.mode == Pointer.Mode.OFF) pointer.start() else pointer.stop() }
+        centerBtn = plainBtn("Re-center") { pointer.askCenter() }
+        calibrateBtn = plainBtn("Calibrate") { pointer.calibrate() }
+        col.addView(row(pointerBtn, centerBtn, calibrateBtn))
+        pointerStatus = TextView(this).apply {
+            textSize = 16f
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        col.addView(CheckBox(this).apply {
+            text = "Highlight items under the cursor"
+            isChecked = prefs().getBoolean(HIGHLIGHT_KEY, true)
+            pointer.highlight = isChecked
+            setOnCheckedChangeListener { _, on ->
+                pointer.highlight = on
+                prefs().edit().putBoolean(HIGHLIGHT_KEY, on).apply()
+            }
+        })
+        col.addView(pointerStatus)
+        // Swallows touches, and keeps the "back" swipe from the edge from working there.
+        val deadZone = View(this).apply {
+            isClickable = true
+            isSoundEffectsEnabled = false
+            if (Build.VERSION.SDK_INT >= 29) addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                v.systemGestureExclusionRects = listOf(Rect(-dp(16), 0, v.width + dp(16), v.height))
+            }
+        }
+        col.addView(deadZone, LinearLayout.LayoutParams(match, 0, 1f))
+        return col
+    }
+
+    private fun renderPointer() {
+        val on = pointer.mode != Pointer.Mode.OFF
+        pointerBtn.text = if (on) "Stop" else "Start"
+        centerBtn.isEnabled = pointer.mode == Pointer.Mode.ON
+        calibrateBtn.isEnabled = on
+        pointerStatus.text = pointer.message
+        if (on == pointerWasOn) return
+        pointerWasOn = on
+        ignoreBack.isEnabled = on
+        // Turning the phone must not turn the screen, and it has to stay on for the buttons.
+        requestedOrientation =
+            if (on) ActivityInfo.SCREEN_ORIENTATION_LOCKED else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        if (on) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            bars.hide(WindowInsetsCompat.Type.navigationBars())
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            bars.show(WindowInsetsCompat.Type.navigationBars())
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val volume = event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+        if (!volume || pointer.mode == Pointer.Mode.OFF) return super.dispatchKeyEvent(event)
+        pointer.onKey(event)
+        return true
     }
 
     private fun toggleMirror() {
@@ -601,7 +681,7 @@ class MainActivity : AppCompatActivity() {
     /** Taps are linear: when calibrated, the picture is de-warped to fill the view, so
      *  the view already matches the logical TV screen; uncalibrated it's close near center. */
     private fun toLogical(u: Float, v: Float): Pair<Int, Int> =
-        (u * MIRROR_W).toInt().coerceIn(0, MIRROR_W - 1) to (v * MIRROR_H).toInt().coerceIn(0, MIRROR_H - 1)
+        (u * TvClient.SCREEN_W).toInt().coerceIn(0, TvClient.SCREEN_W - 1) to (v * TvClient.SCREEN_H).toInt().coerceIn(0, TvClient.SCREEN_H - 1)
 
     private fun startCalibration() {
         if (!wantMirror) {
@@ -695,7 +775,7 @@ class MainActivity : AppCompatActivity() {
     // behind (the TV would keep showing us as paired).
     private suspend fun closeLinks() = withContext(NonCancellable) { linkMutex.withLock { dropLinks() } }
 
-    private suspend fun openLinks(t: Target): String? =
+    private suspend fun openLinks(t: Target) =
         withContext(NonCancellable) { linkMutex.withLock { dropLinks(); makeLinks(t) } }
 
     private suspend fun dropLinks() {
@@ -706,12 +786,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private suspend fun connectTo(ip: String) {
-        val t = Target(ip, port(), codeField.text.toString().trim())
+        val t = Target(ip, port())
         connectBtn.isEnabled = false
         try {
             status.text = "Connecting to $ip:${t.port}\u2026"
-            val refused = openLinks(t)
-            if (refused == null) onConnected(t) else onDisconnected(refused)
+            openLinks(t)
+            onConnected(t)
         } catch (e: Throwable) {
             closeLinks()
             onDisconnected("Connect failed: ${e.message}")
@@ -720,22 +800,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** Pair and open adb. Returns null, or why the TV refused; throws if it can't be reached. */
-    private suspend fun makeLinks(t: Target): String? {
-        // If the TV app is running, require its pairing code.
-        if (PairSession.isAvailable(t.ip)) {
-            if (t.code.isEmpty()) return "Enter the pairing code shown on the TV"
-            pairSession = PairSession.open(t.ip, t.code) { droppedByTv ->
-                runOnUiThread { if (droppedByTv) leave("Disconnected by the TV") else onLinkLost() }
-            } ?: return "Wrong pairing code"
+    /** Throws if the TV can't be reached. */
+    private suspend fun makeLinks(t: Target) {
+        pairSession = PairSession.open(t.ip) { droppedByTv ->
+            runOnUiThread { if (droppedByTv) leave("Disconnected by the TV") else onLinkLost() }
         }
         tv.connect(t.ip, keyPair, t.port)
-        return null
     }
 
     private fun onConnected(t: Target) {
         target = t
-        prefs().edit().putString("ip", t.ip).putInt("port", t.port).putString("code", t.code).apply()
+        prefs().edit().putString("ip", t.ip).putInt("port", t.port).apply()
         status.text = "Connected to ${t.ip}:${t.port}"
         connectBtn.text = "Disconnect"
         setRemoteEnabled(true)
@@ -757,15 +832,9 @@ class MainActivity : AppCompatActivity() {
         reconnectJob = ui.launch {
             while (true) {
                 try {
-                    val refused = openLinks(t)
+                    openLinks(t)
                     ensureActive()
-                    if (refused == null) {
-                        onConnected(t)
-                    } else {
-                        target = null
-                        stopMirror()
-                        onDisconnected(refused)
-                    }
+                    onConnected(t)
                     return@launch
                 } catch (e: CancellationException) {
                     closeLinks()   // we may have been cancelled just after it connected
@@ -790,6 +859,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         super.onStop()
+        pointer.stop()
         tunnel.stop()
         reconnectJob?.cancel()   // don't retry in the background
     }
@@ -977,6 +1047,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setRemoteEnabled(enabled: Boolean) {
         remoteButtons.forEach { it.isEnabled = enabled }
+        if (!enabled) pointer.stop("Not connected to the TV")
     }
 
     private fun row(vararg views: View): LinearLayout = LinearLayout(this).apply {
@@ -1018,8 +1089,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_FOCUS_PLUS = KeyEvent.KEYCODE_F4
         private const val KEY_FOCUS_MINUS = KeyEvent.KEYCODE_F5
 
-        private const val MIRROR_W = 1280       // logical TV resolution for input tap/swipe
-        private const val MIRROR_H = 720
         private const val CALIB_KEY = "screen_calib"
+        private const val HIGHLIGHT_KEY = "pointer_highlight"
     }
 }
