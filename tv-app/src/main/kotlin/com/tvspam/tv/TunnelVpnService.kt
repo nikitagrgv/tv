@@ -104,6 +104,7 @@ class TunnelVpnService : VpnService() {
                 }
             } catch (e: Goodbye) {
                 why = e.message!!
+                Log.i(TAG, "tunnel ends: $why")
             } catch (_: InterruptedException) {
             } catch (e: Throwable) {
                 Log.e(TAG, "tunnel failed", e)
@@ -132,6 +133,7 @@ class TunnelVpnService : VpnService() {
             try {
                 if (vpn == null) openVpn()
             } catch (e: Throwable) {
+                Log.e(TAG, "can't open the VPN", e)
                 s.send("ERR ${e.message}")
                 throw Goodbye(e.message ?: "Tunnel failed")
             }

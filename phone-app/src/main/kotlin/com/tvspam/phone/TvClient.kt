@@ -107,6 +107,14 @@ class TvClient(private val agentJar: () -> ByteArray) {
         if ("Error" in out) throw IOException(out.lines().first { "Error" in it })
     }
 
+    /**
+     * Force-stop Google Play on the TV. It restarts in the background every few seconds there
+     * and competes with the browser for the little memory. Nothing is deleted: it stays quiet
+     * until someone opens it, only apps don't update until then. False if it didn't work.
+     */
+    suspend fun stopGooglePlay(): Boolean =
+        "stopped=true" in run("am force-stop $PLAY; dumpsys package $PLAY | grep -o 'stopped=[a-z]*'")
+
     private suspend fun typeLine(line: String) {
         val a = agent
         if (a != null) {
@@ -176,6 +184,7 @@ class TvClient(private val agentJar: () -> ByteArray) {
         const val SCREEN_W = 1280
         const val SCREEN_H = 720
 
+        private const val PLAY = "com.android.vending"
         private const val CONNECT_TIMEOUT_MS = 4000
         private val YOUTUBE = Regex("""^https?://(?:(?:www|m|music)\.)?(?:youtube\.com/(?:watch\?(?:.*&)?v=|shorts/|live/)|youtu\.be/)([\w-]{11})""")
     }

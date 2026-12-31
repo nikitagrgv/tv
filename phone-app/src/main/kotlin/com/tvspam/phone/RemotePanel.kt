@@ -18,6 +18,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
@@ -194,6 +195,8 @@ class RemotePanel(
             tvKey("F \u2212", KEY_FOCUS_MINUS, repeats = true),
             tvKey("F +", KEY_FOCUS_PLUS, repeats = true),
         )
+        title("TV is slow: free up its memory")
+        add(Key(context, "Stop Google Play") { stopGooglePlay() }.also { tvKeys.add(it) })
         title("Picture on the phone: quality")
         for (q in ScreenView.Quality.values()) {
             qualityKeys.add(Key(context, q.label) { screen.quality = q; render() })
@@ -218,6 +221,18 @@ class RemotePanel(
     private fun keyRow(vararg keys: Key?) = LinearLayout(context).apply {
         for (k in keys) {
             addView(k ?: View(context), LayoutParams(0, MATCH, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
+        }
+    }
+
+    private fun stopGooglePlay() {
+        scope.launch {
+            val result = try {
+                if (tv.stopGooglePlay()) "Google Play is stopped on the TV until you open it there"
+                else "The TV didn't let Google Play be stopped"
+            } catch (e: Throwable) {
+                "Couldn't reach the TV: ${e.message}"
+            }
+            Toast.makeText(context, result, Toast.LENGTH_LONG).show()
         }
     }
 

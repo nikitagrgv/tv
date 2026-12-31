@@ -122,15 +122,28 @@ class TunnelService : Service() {
     private fun keepConnected(tv: InetSocketAddress, adbPort: Int, token: String, socks: SocksServer) {
         var asked = false   // whether the TV was told to expect us since the last success
         var lastUp = SystemClock.elapsedRealtime()
+        var refusals = 0   // in a row
         while (!stopping) {
             try {
                 Socket().use { s ->
                     s.connect(tv, 4000)
                     follow(s, token, socks) {
                         asked = false
+                        refusals = 0
                         lastUp = SystemClock.elapsedRealtime()
                     }
                 }
+            } catch (e: TvRefused) {
+                // Often temporary: the projector kills our app there when memory runs out, and
+                // it may not come back at the first try.
+                if (++refusals >= MAX_REFUSALS) {
+                    main.post { stop("The TV can't use this phone: ${e.message}") }
+                    return
+                }
+                Log.w(TAG, "the TV refused: ${e.message}")
+                main.post { setState("The TV isn't ready (${e.message}), trying again\u2026") }
+                asked = false
+                Thread.sleep(2000)
             } catch (e: IOException) {
                 Log.d(TAG, "control link: ${e.message}")
                 // after asking it over adb, the TV should have been there
@@ -157,7 +170,10 @@ class TunnelService : Service() {
 
     private fun callTv(ip: String, adbPort: Int, token: String) {
         Dadb.create(ip, adbPort, AdbKeys.load(this), 4000, 10_000).use { d ->
-            if ("package:" !in d.shell("pm path $TV_APP").output) {
+            // Only a clear answer counts: under load the command may also fail.
+            if ("missing" in d.shell("pm list packages $TV_APP | grep -q $TV_APP || echo missing").output &&
+                "package:android" in d.shell("pm list packages android").output
+            ) {
                 main.post { stop("Install tvspam on the TV first") }
                 return
             }
@@ -177,10 +193,7 @@ class TunnelService : Service() {
         send("TVSPAM $token CONTROL")
         if (receive() != "OK") throw IOException("refused by the TV")
         val answer = receive()
-        if (answer != "UP") {
-            main.post { stop("The TV can't use this phone: ${answer.removePrefix("ERR ")}") }
-            return
-        }
+        if (answer != "UP") throw TvRefused(answer.removePrefix("ERR "))
         control = s
         socks.linkUp = true
         main.post { setState(null) }
@@ -200,6 +213,9 @@ class TunnelService : Service() {
             main.post { if (control == null) setState("TV disconnected \u2014 reconnecting\u2026") }
         }
     }
+
+    /** The TV answered, but couldn't start its side of the tunnel. */
+    private class TvRefused(message: String) : IOException(message)
 
     // --- state and notification (main thread) ---
 
@@ -330,6 +346,7 @@ class TunnelService : Service() {
         private const val NOTIF_ID = 1
         private const val TICK_MS = 2000L
         private const val LINK_TIMEOUT_MS = 10_000
+        private const val MAX_REFUSALS = 6
         private const val GIVE_UP_MS = 10 * 60 * 1000L
 
         private fun newToken(): String =
