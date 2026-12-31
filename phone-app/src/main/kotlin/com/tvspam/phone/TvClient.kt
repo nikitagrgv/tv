@@ -95,15 +95,24 @@ class TvClient(private val agentJar: () -> ByteArray) {
         }
     }
 
-    /** Open a web link on the TV. YouTube videos open in the TV's YouTube app if it's there. */
+    /**
+     * Open a web link on the TV. YouTube videos open in the TV's YouTube app if it's there.
+     *
+     * The browser is closed first: on the projector's 1 GB a second page often doesn't fit, the
+     * system then kills the browser's page processes and it stays blank.
+     */
     suspend fun openLink(url: String) {
-        val view = "am start -a android.intent.action.VIEW -d "
+        val view = "-a android.intent.action.VIEW -d "
         val video = YOUTUBE.find(url)?.groupValues?.get(1)
         if (video != null) {
-            val out = run(view + "'https://www.youtube.com/watch?v=$video' -p com.google.android.youtube.tv 2>&1")
+            val out = run("am start $view'https://www.youtube.com/watch?v=$video' -p com.google.android.youtube.tv 2>&1")
             if ("Error" !in out) return
         }
-        val out = run(view + "'" + url.replace("'", "%27") + "' 2>&1")
+        val quoted = "'" + url.replace("'", "%27") + "'"
+        val browser = run("cmd package resolve-activity --brief $view$quoted").trim().lines().last().trim()
+        // "android/..." is the "open with" dialog: several browsers and no default yet
+        val fresh = if ("/" in browser && !browser.startsWith("android/")) "-S -n $browser " else ""
+        val out = run("am start $fresh$view$quoted 2>&1")
         if ("Error" in out) throw IOException(out.lines().first { "Error" in it })
     }
 
