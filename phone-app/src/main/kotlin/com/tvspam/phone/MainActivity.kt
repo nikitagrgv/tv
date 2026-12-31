@@ -6,8 +6,7 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
-import android.graphics.Color
-import android.graphics.Matrix
+import android.content.res.Configuration
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.net.Uri
@@ -15,23 +14,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
-import android.text.Editable
 import android.text.InputType
-import android.text.TextWatcher
-import android.view.Gravity
 import android.view.KeyEvent
-import android.graphics.SurfaceTexture
-import android.view.MotionEvent
-import android.view.Surface
-import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
-import kotlin.math.hypot
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -73,9 +63,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var secResult: TextView
     private lateinit var tunnelBtn: Button
     private lateinit var tunnelStatus: TextView
-    private lateinit var textField: EditText
-    private val remoteButtons = mutableListOf<View>()
-
     // what we're connected to (kept while reconnecting), and the pairing link to the TV app
     private class Target(val ip: String, val port: Int)
     private var target: Target? = null
@@ -95,46 +82,12 @@ class MainActivity : AppCompatActivity() {
     private var pendingLink: String? = null   // shared to us, opens on the TV once connected
     private val linkMutex = Mutex()   // opening and closing links never overlap
 
-    // live text mirror state
-    @Volatile
-    private var suppressWatcher = false
-    private var sentText = ""
-    private val textMutex = Mutex()
+    private val remote by lazy { RemotePanel(this, tv, ui, prefs()) { onLinkLost() } }
 
-    // screen mirror state
-    private var mirror: ScreenMirror? = null
-    private lateinit var textureView: TextureView
-    private var mirrorSurface: Surface? = null
-    private lateinit var mirrorStatus: TextView
-    private lateinit var screenTextField: EditText
-    private lateinit var mirrorToggleBtn: Button
-    private lateinit var mirrorOverlay: TextView
-    @Volatile
-    private var wantMirror = false
-    private var quality = Quality.MED
-    private val qualityButtons = mutableListOf<Button>()
-
-    // keystone de-warp: 4 normalized corners of the TV picture within the mirror view.
-    // When calibrated, the picture is transformed to fill the view (so taps are linear);
-    // during calibration the raw (warped) picture is shown so the corners can be tapped.
-    private var calibrated = false
-    private val calibCorners = FloatArray(8)
-    private var calibrating = false
-    private var calibIndex = 0
-    private val cornerNames = arrayOf("top-left", "top-right", "bottom-right", "bottom-left")
-    private var downU = 0f
-    private var downV = 0f
-    private var dragging = false
-    private var liveTouch = false
-
-    private enum class Quality(val label: String, val w: Int, val h: Int, val bitRate: Int) {
-        LOW("Low", 640, 360, 1_500_000),
-        MED("Medium", 960, 540, 4_000_000),
-        HIGH("High", 1280, 720, 8_000_000),
-    }
-
+    private lateinit var tabBar: LinearLayout
     private val tabButtons = mutableListOf<Button>()
     private val tabViews = mutableListOf<View>()
+    private var tab = TAB_CONNECTION
 
     private val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
     private val match = LinearLayout.LayoutParams.MATCH_PARENT
@@ -142,15 +95,14 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        val tabBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        tabBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(match, 0, 1f)
         }
 
         addTab(tabBar, content, "Connection", connectionPanel())
-        addTab(tabBar, content, "Remote", remotePanel())
-        addTab(tabBar, content, "Screen", screenPanel())
+        addTab(tabBar, content, "Remote", remote)
         addTab(tabBar, content, "Pointer", pointerPanel())
 
         val root = LinearLayout(this).apply {
@@ -159,12 +111,11 @@ class MainActivity : AppCompatActivity() {
             addView(content)
         }
         setContentView(root)
-        loadCalibration()
         onBackPressedDispatcher.addCallback(this, ignoreBack)
         renderPointer()
         tv.onLost = { runOnUiThread { onLinkLost() } }
 
-        selectTab(0)
+        selectTab(TAB_CONNECTION)
         setRemoteEnabled(false)
         if (savedInstanceState != null || !handleShare(intent)) {
             doSearch(autoConnect = false)   // try to find the TV on launch
@@ -249,8 +200,7 @@ class MainActivity : AppCompatActivity() {
         val index = tabButtons.size
         val btn = Button(this).apply {
             text = title
-            isAllCaps = false   // so four of them fit
-            setPadding(0, 0, 0, 0)
+            isAllCaps = false
             layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
             setOnClickListener { selectTab(index) }
         }
@@ -269,12 +219,31 @@ class MainActivity : AppCompatActivity() {
             it.clearFocus()
             getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0)
         }
-        if (index != tabViews.lastIndex) pointer.stop()
+        tab = index
+        if (index != TAB_POINTER) pointer.stop()
         tabViews.forEachIndexed { i, v -> v.visibility = if (i == index) View.VISIBLE else View.GONE }
         tabButtons.forEachIndexed { i, b ->
             b.setTypeface(null, if (i == index) Typeface.BOLD else Typeface.NORMAL)
             b.alpha = if (i == index) 1f else 0.6f
         }
+        layOut()
+    }
+
+    /** Held sideways, the remote needs the whole screen: turn the phone back to change tabs. */
+    private fun layOut() {
+        val sideways = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        remote.setSideways(sideways)
+        remote.screen.visible = tab == TAB_REMOTE && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        val whole = sideways && tab == TAB_REMOTE
+        tabBar.visibility = if (whole) View.GONE else View.VISIBLE
+        val bars = WindowCompat.getInsetsController(window, window.decorView)
+        bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (whole) bars.hide(WindowInsetsCompat.Type.statusBars()) else bars.show(WindowInsetsCompat.Type.statusBars())
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        layOut()
     }
 
     // --- tab 1: connection + badbox ---
@@ -339,115 +308,7 @@ class MainActivity : AppCompatActivity() {
         return ScrollView(this).apply { addView(col) }
     }
 
-    // --- tab 2: remote ---
-
-    private fun remotePanel(): View {
-        val col = column()
-        col.addView(row(keyBtn("Power", KeyEvent.KEYCODE_POWER), keyBtn("Home", KeyEvent.KEYCODE_HOME)))
-        col.addView(row(keyBtn("Vol \u2212", KeyEvent.KEYCODE_VOLUME_DOWN), keyBtn("Mute", KeyEvent.KEYCODE_VOLUME_MUTE), keyBtn("Vol +", KeyEvent.KEYCODE_VOLUME_UP)))
-        col.addView(centered(keyBtn("\u25B2", KeyEvent.KEYCODE_DPAD_UP)))
-        col.addView(row(keyBtn("\u25C0", KeyEvent.KEYCODE_DPAD_LEFT), keyBtn("OK", KeyEvent.KEYCODE_DPAD_CENTER), keyBtn("\u25B6", KeyEvent.KEYCODE_DPAD_RIGHT)))
-        col.addView(centered(keyBtn("\u25BC", KeyEvent.KEYCODE_DPAD_DOWN)))
-        col.addView(row(keyBtn("\u2630 Menu", KeyEvent.KEYCODE_MENU), keyBtn("Source", KeyEvent.KEYCODE_TV_INPUT), keyBtn("\u21A9 Back", KeyEvent.KEYCODE_BACK)))
-        col.addView(row(keyBtn("F +", KEY_FOCUS_PLUS), keyBtn("F \u2212", KEY_FOCUS_MINUS)))
-
-        col.addView(sectionLabel("Text input (live \u2014 mirrors as you type)"))
-        textField = EditText(this).apply {
-            hint = "Type here; it goes to the TV as you type"
-            layoutParams = LinearLayout.LayoutParams(match, wrap)
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
-                override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
-                override fun afterTextChanged(s: Editable?) = onTextTyped(s?.toString() ?: "")
-            })
-        }
-        col.addView(textField)
-        col.addView(
-            row(
-                textBtn("\u23CE Enter") { onEnter() },
-                textBtn("Clear") { textField.setText("") },
-            )
-        )
-        return ScrollView(this).apply { addView(col) }
-    }
-
-    // --- tab 3: screen (placeholder) ---
-
-    private fun screenPanel(): View {
-        val col = column()
-        // mirror on/off toggle (kept on the tab for quick switching) + settings
-        mirrorToggleBtn = Button(this).apply {
-            text = "Start mirror"
-            layoutParams = LinearLayout.LayoutParams(0, wrap, 2f)
-            setOnClickListener { toggleMirror() }
-        }
-        col.addView(row(mirrorToggleBtn, plainBtn("\u2699 Settings") { showMirrorSettings() }))
-        // quick controls you need while watching the mirror
-        col.addView(
-            row(
-                keyBtn("\u2190 Back", KeyEvent.KEYCODE_BACK),
-                keyBtn("\u2302 Home", KeyEvent.KEYCODE_HOME),
-                keyBtn("OK", KeyEvent.KEYCODE_DPAD_CENTER),
-            )
-        )
-        screenTextField = EditText(this).apply {
-            hint = "Type to the TV"
-            layoutParams = LinearLayout.LayoutParams(0, wrap, 2f)
-        }
-        col.addView(
-            row(
-                screenTextField,
-                plainBtn("Send") { screenSend() },
-                textBtn("\u23CE") { sendKey(KeyEvent.KEYCODE_ENTER) },
-            )
-        )
-        mirrorStatus = TextView(this).apply {
-            text = "Screen mirror idle"
-            setPadding(0, dp(4), 0, dp(4))
-        }
-        col.addView(mirrorStatus)
-        textureView = TextureView(this).apply {
-            setOnTouchListener { _, e -> handleTouch(e); true }
-            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                    mirrorSurface = Surface(st)
-                    applyDisplayTransform()
-                    if (wantMirror) mirrorSurface?.let { actuallyStartMirror(it) }
-                }
-
-                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                    applyDisplayTransform()
-                }
-
-                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                    mirror?.stop()
-                    mirror = null
-                    mirrorSurface?.release()
-                    mirrorSurface = null
-                    return true
-                }
-
-                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-            }
-        }
-        mirrorOverlay = TextView(this).apply {
-            text = "Mirror off"
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.BLACK)
-            setTextColor(Color.parseColor("#777777"))
-            textSize = 16f
-        }
-        val fill = FrameLayout.LayoutParams.MATCH_PARENT
-        val frame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(match, 0, 1f)
-            addView(textureView, FrameLayout.LayoutParams(fill, fill))
-            addView(mirrorOverlay, FrameLayout.LayoutParams(fill, fill))
-        }
-        col.addView(frame)
-        return col
-    }
-
-    // --- tab 4: pointer ---
+    // --- tab 3: pointer (tab 2 is RemotePanel) ---
 
     /** Controls only at the top: the hand that holds the phone touches the lower part. */
     private fun pointerPanel(): View {
@@ -497,7 +358,6 @@ class MainActivity : AppCompatActivity() {
         val bars = WindowCompat.getInsetsController(window, window.decorView)
         if (on) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             bars.hide(WindowInsetsCompat.Type.navigationBars())
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -512,241 +372,12 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
-    private fun toggleMirror() {
-        if (wantMirror) stopMirror() else startMirror()
-    }
-
-    private fun updateMirrorToggle() {
-        if (::mirrorToggleBtn.isInitialized) {
-            mirrorToggleBtn.text = if (wantMirror) "Stop mirror" else "Start mirror"
-        }
-    }
-
-    private fun startMirror() {
-        if (!tv.isConnected) {
-            mirrorStatus.text = "Connect first."
-            return
-        }
-        wantMirror = true
-        updateMirrorToggle()
-        val surface = mirrorSurface
-        if (surface != null && surface.isValid) actuallyStartMirror(surface)
-        else mirrorStatus.text = "Preparing\u2026"
-    }
-
-    private fun actuallyStartMirror(surface: Surface) {
-        mirror?.stop()
-        mirror = ScreenMirror(tv, surface, quality.w, quality.h, quality.bitRate) { s ->
-            runOnUiThread {
-                mirrorStatus.text = s
-                if (s == "Mirroring") mirrorOverlay.visibility = View.GONE
-            }
-        }
-        mirror?.start()
-    }
-
-    private fun stopMirror() {
-        wantMirror = false
-        updateMirrorToggle()
-        mirror?.stop()
-        mirror = null
-        mirrorOverlay.text = "Mirror off"
-        mirrorOverlay.visibility = View.VISIBLE
-        mirrorStatus.text = "Screen mirror stopped"
-    }
-
-    private fun screenSend() {
-        if (!tv.isConnected) {
-            mirrorStatus.text = "Connect first."
-            return
-        }
-        val t = screenTextField.text.toString()
-        if (t.isEmpty()) return
-        ui.launch {
-            try {
-                tv.typeText(t)
-                screenTextField.setText("")
-            } catch (e: Throwable) {
-                mirrorStatus.text = "Send failed: ${e.message}"
-            }
-        }
-    }
-
     private fun plainBtn(label: String, onClick: () -> Unit): Button =
         Button(this).apply {
             text = label
             layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
             setOnClickListener { onClick() }
         }
-
-    /** Mirror controls moved off the main Screen tab into a dialog. */
-    private fun showMirrorSettings() {
-        val v = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(8))
-        }
-        val dialog = androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle("Screen settings")
-            .setView(v)
-            .setPositiveButton("Done", null)
-            .create()
-
-        v.addView(sectionLabel("Quality"))
-        qualityButtons.clear()
-        v.addView(row(qualityBtn(Quality.LOW), qualityBtn(Quality.MED), qualityBtn(Quality.HIGH)))
-        updateQualityButtons()
-        v.addView(sectionLabel("Tap calibration \u2014 tap the 4 picture corners"))
-        v.addView(
-            row(
-                plainBtn("Calibrate") { dialog.dismiss(); startCalibration() },
-                plainBtn("Reset") { resetCalibration() },
-            )
-        )
-        dialog.show()
-    }
-
-    private fun qualityBtn(q: Quality): Button {
-        val b = Button(this).apply {
-            text = q.label
-            layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
-            setOnClickListener { setQuality(q) }
-        }
-        qualityButtons.add(b)
-        return b
-    }
-
-    private fun setQuality(q: Quality) {
-        quality = q
-        updateQualityButtons()
-        if (mirror != null) {                       // restart with new quality
-            val surface = mirrorSurface
-            if (surface != null && surface.isValid) actuallyStartMirror(surface)
-        }
-    }
-
-    private fun updateQualityButtons() {
-        val selected = Quality.values().indexOf(quality)
-        qualityButtons.forEachIndexed { i, b ->
-            b.alpha = if (i == selected) 1f else 0.6f
-            b.setTypeface(null, if (i == selected) Typeface.BOLD else Typeface.NORMAL)
-        }
-    }
-
-    // --- screen taps (with keystone de-warp) ---
-
-    private fun handleTouch(e: MotionEvent) {
-        val w = textureView.width.toFloat()
-        val h = textureView.height.toFloat()
-        if (w <= 0f || h <= 0f) return
-        val u = (e.x / w).coerceIn(0f, 1f)
-        val v = (e.y / h).coerceIn(0f, 1f)
-
-        if (calibrating) {
-            if (e.action == MotionEvent.ACTION_DOWN) recordCalibCorner(u, v)
-            return
-        }
-        if (!tv.isConnected) return
-        when (e.action) {
-            MotionEvent.ACTION_DOWN -> {
-                downU = u; downV = v
-                dragging = false
-                val (x, y) = toLogical(u, v)
-                liveTouch = tv.touchDown(x, y)
-            }
-            MotionEvent.ACTION_MOVE -> {
-                // Ignore finger jitter, or the TV would see a tiny scroll instead of a tap.
-                if (!dragging && hypot((u - downU) * w, (v - downV) * h) < dp(10)) return
-                dragging = true
-                val (x, y) = toLogical(u, v)
-                if (liveTouch) tv.touchMove(x, y)
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val (x1, y1) = toLogical(downU, downV)
-                val (x2, y2) = if (dragging) toLogical(u, v) else x1 to y1
-                if (liveTouch) {
-                    tv.touchUp(x2, y2)
-                    return
-                }
-                ui.launch {
-                    try {
-                        if (dragging) tv.swipe(x1, y1, x2, y2) else tv.tap(x1, y1)
-                    } catch (ex: Throwable) {
-                        mirrorStatus.text = "Tap failed: ${ex.message}"
-                    }
-                }
-            }
-        }
-    }
-
-    /** Taps are linear: when calibrated, the picture is de-warped to fill the view, so
-     *  the view already matches the logical TV screen; uncalibrated it's close near center. */
-    private fun toLogical(u: Float, v: Float): Pair<Int, Int> =
-        (u * TvClient.SCREEN_W).toInt().coerceIn(0, TvClient.SCREEN_W - 1) to (v * TvClient.SCREEN_H).toInt().coerceIn(0, TvClient.SCREEN_H - 1)
-
-    private fun startCalibration() {
-        if (!wantMirror) {
-            mirrorStatus.text = "Start the mirror first, then Calibrate."
-            return
-        }
-        calibrating = true
-        calibIndex = 0
-        applyDisplayTransform()   // show the raw (warped) picture so corners can be tapped
-        mirrorStatus.text = "Calibrate: tap the ${cornerNames[0]} corner of the TV picture"
-    }
-
-    private fun recordCalibCorner(u: Float, v: Float) {
-        calibCorners[calibIndex * 2] = u
-        calibCorners[calibIndex * 2 + 1] = v
-        calibIndex++
-        if (calibIndex >= 4) {
-            calibrating = false
-            calibrated = true
-            saveCalibration()
-            applyDisplayTransform()   // de-warp: the picture now fills the view
-            mirrorStatus.text = "Calibrated \u2014 picture straightened"
-        } else {
-            mirrorStatus.text = "Calibrate: tap the ${cornerNames[calibIndex]} corner"
-        }
-    }
-
-    private fun resetCalibration() {
-        calibrated = false
-        calibrating = false
-        prefs().edit().remove(CALIB_KEY).apply()
-        applyDisplayTransform()   // back to the raw picture
-        mirrorStatus.text = "Calibration reset (raw picture)"
-    }
-
-    /** De-warp the TextureView by mapping the calibrated picture corners to the full view. */
-    private fun applyDisplayTransform() {
-        if (!::textureView.isInitialized) return
-        val w = textureView.width.toFloat()
-        val h = textureView.height.toFloat()
-        if (w <= 0f || h <= 0f) return
-        val m = Matrix()
-        if (calibrated && !calibrating) {
-            val src = FloatArray(8)
-            for (i in 0 until 4) {
-                src[i * 2] = calibCorners[i * 2] * w
-                src[i * 2 + 1] = calibCorners[i * 2 + 1] * h
-            }
-            val dst = floatArrayOf(0f, 0f, w, 0f, w, h, 0f, h)
-            m.setPolyToPoly(src, 0, dst, 0, 4)
-        }
-        textureView.setTransform(m)
-    }
-
-    private fun saveCalibration() {
-        prefs().edit().putString(CALIB_KEY, calibCorners.joinToString(",")).apply()
-    }
-
-    private fun loadCalibration() {
-        val parts = prefs().getString(CALIB_KEY, null)?.split(",")?.mapNotNull { it.toFloatOrNull() } ?: return
-        if (parts.size == 8) {
-            for (i in 0 until 8) calibCorners[i] = parts[i]
-            calibrated = true
-        }
-    }
 
     private fun prefs() = getSharedPreferences("tvremote", Context.MODE_PRIVATE)
 
@@ -764,7 +395,6 @@ class MainActivity : AppCompatActivity() {
     private fun leave(message: String) {
         target = null
         reconnectJob?.cancel()
-        stopMirror()
         ui.launch {
             closeLinks()
             onDisconnected(message)
@@ -814,7 +444,6 @@ class MainActivity : AppCompatActivity() {
         status.text = "Connected to ${t.ip}:${t.port}"
         connectBtn.text = "Disconnect"
         setRemoteEnabled(true)
-        resetTextBuffer()
         openPendingLink()
     }
 
@@ -850,6 +479,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         tunnel.start()
+        layOut()
         if (target == null) return
         ui.launch {
             reconnectJob?.join()   // cancelled by onStop, may still be cleaning up
@@ -860,6 +490,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         super.onStop()
         pointer.stop()
+        remote.screen.visible = false
         tunnel.stop()
         reconnectJob?.cancel()   // don't retry in the background
     }
@@ -920,55 +551,6 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    // --- remote ---
-
-    private fun sendKey(code: Int) {
-        ui.launch {
-            try {
-                tv.key(code)
-            } catch (e: Throwable) {
-                onLinkLost()
-            }
-        }
-    }
-
-    /** Each keystroke: small coalesce window, then mirror the latest text diff. */
-    private fun onTextTyped(current: String) {
-        if (suppressWatcher) return
-        ui.launch {
-            delay(90)
-            // Serialize sends; always diff against the current field text so bursts coalesce.
-            textMutex.withLock { syncText(textField.text.toString()) }
-        }
-    }
-
-    /** Send only what changed since the last sync: backspaces then new chars. */
-    private suspend fun syncText(current: String) {
-        if (!tv.isConnected) return
-        val prefix = current.commonPrefixWith(sentText).length
-        val deletes = sentText.length - prefix
-        val inserts = current.substring(prefix)
-        try {
-            if (deletes > 0) tv.key(KeyEvent.KEYCODE_DEL, deletes)
-            if (inserts.isNotEmpty()) tv.typeText(inserts)
-            sentText = current
-        } catch (e: Throwable) {
-            onLinkLost()
-        }
-    }
-
-    private fun onEnter() {
-        sendKey(KeyEvent.KEYCODE_ENTER)
-        resetTextBuffer()   // the TV field usually changes after Enter
-    }
-
-    private fun resetTextBuffer() {
-        suppressWatcher = true
-        textField.setText("")
-        suppressWatcher = false
-        sentText = ""
-    }
-
     // --- security ---
 
     private fun doScan() {
@@ -1025,28 +607,8 @@ class MainActivity : AppCompatActivity() {
         setPadding(dp(16), dp(16), dp(16), dp(16))
     }
 
-    private fun keyBtn(label: String, keyCode: Int): Button {
-        val b = Button(this).apply {
-            text = label
-            layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
-            setOnClickListener { sendKey(keyCode) }
-        }
-        remoteButtons.add(b)
-        return b
-    }
-
-    private fun textBtn(label: String, onClick: () -> Unit): Button {
-        val b = Button(this).apply {
-            text = label
-            layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
-            setOnClickListener { onClick() }
-        }
-        remoteButtons.add(b)
-        return b
-    }
-
     private fun setRemoteEnabled(enabled: Boolean) {
-        remoteButtons.forEach { it.isEnabled = enabled }
+        remote.setConnected(enabled)
         if (!enabled) pointer.stop("Not connected to the TV")
     }
 
@@ -1056,13 +618,6 @@ class MainActivity : AppCompatActivity() {
             if (v.layoutParams == null) v.layoutParams = LinearLayout.LayoutParams(0, wrap, 1f)
             addView(v)
         }
-    }
-
-    private fun centered(view: View): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER
-        view.layoutParams = LinearLayout.LayoutParams(dp(110), wrap)
-        addView(view)
     }
 
     private fun sectionLabel(text: String): TextView = TextView(this).apply {
@@ -1078,18 +633,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        mirror?.stop()
-        mirrorSurface?.release()
+        remote.screen.stop()
         ui.cancel()
         CoroutineScope(Dispatchers.IO).launch { closeLinks() }
     }
 
     companion object {
-        // Focus +/- on the projector's own remote are these keys.
-        private const val KEY_FOCUS_PLUS = KeyEvent.KEYCODE_F4
-        private const val KEY_FOCUS_MINUS = KeyEvent.KEYCODE_F5
+        private const val TAB_CONNECTION = 0
+        private const val TAB_REMOTE = 1
+        private const val TAB_POINTER = 2
 
-        private const val CALIB_KEY = "screen_calib"
         private const val HIGHLIGHT_KEY = "pointer_highlight"
     }
 }
